@@ -1091,7 +1091,8 @@ func NewConfig(config string, exclude []string) (*Config, error) {
 	}
 
 	for _, i := range xrayConfig.InboundConfigs {
-		if i.Protocol == Shadowsocks {
+		excluded := slices.Contains(exclude, i.Tag)
+		if !excluded && i.Protocol == Shadowsocks {
 			method, ok := i.Settings["method"].(string)
 			if value := i.Settings["method"]; value != nil && !ok {
 				return nil, fmt.Errorf("inbound %q: Shadowsocks method must be a string", i.Tag)
@@ -1105,7 +1106,7 @@ func NewConfig(config string, exclude []string) (*Config, error) {
 		if i.clients == nil {
 			i.clients = make(map[string]api.Account)
 		}
-		if slices.Contains(exclude, i.Tag) {
+		if excluded {
 			i.mu.Lock()
 			i.exclude = true
 			i.mu.Unlock()
