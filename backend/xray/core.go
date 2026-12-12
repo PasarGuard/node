@@ -248,6 +248,19 @@ func (c *Core) Start(xConfig *Config, debugMode bool) error {
 		return err
 	}
 
+	// Xray prints Go panics and fatal runtime errors to stderr. Without this
+	// they were discarded and a crash only showed up as an exit status.
+	// os/exec copies into a non-file writer from its own goroutine and Wait
+	// returns after that copy ends, so the crash text is recorded before
+	// handleProcessExit runs. WaitDelay bounds the wait if a leftover child
+	// keeps the pipe open.
+	stderr := newStderrWriter(func(line string) {
+		log.Printf("xray stderr: %s", line)
+		c.recordProcessLog(line)
+	})
+	cmd.Stderr = stderr
+	cmd.WaitDelay = time.Second
+
 	// Create a new logger for this core instance
 	c.logger = nodeLogger.New(debugMode)
 	if err = c.logger.SetLogFile(accessFile, errorFile); err != nil {
@@ -271,6 +284,7 @@ func (c *Core) Start(xConfig *Config, debugMode bool) error {
 	waitDone := c.waitDone
 	go func() {
 		waitErr := cmd.Wait()
+		stderr.Flush()
 		close(waitDone)
 		c.handleProcessExit(cmd, waitErr)
 	}()
