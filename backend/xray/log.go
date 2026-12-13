@@ -55,15 +55,17 @@ func writeLogFile(logger *nodeLogger.Logger, line string) {
 	logger.Log(nodeLogger.LogError, line)
 }
 
-// writePumpedLine records a line from the log pump. logger belongs to the process that printed
-// the line: the pump can outlive Stop, which drops c.logger.
-func (c *Core) writePumpedLine(logger *nodeLogger.Logger, line pumpedLine) {
+// writePumpedLine records a line from the log pump. logger and generation belong to the process
+// that printed the line: the pump can outlive Stop, and after the next Start its lines must not
+// reach the new process's diagnostics, runtime tail or log stream.
+func (c *Core) writePumpedLine(logger *nodeLogger.Logger, generation uint64, line pumpedLine) {
+	var current bool
 	if line.startup {
-		c.RecordStartupLog(line.text)
+		current = c.recordStartupLogFrom(generation, line.text)
 	} else {
-		c.RecordRuntimeLog(line.text)
+		current = c.recordRuntimeLogFrom(generation, line.text)
 	}
-	if c.logs != nil {
+	if current && c.logs != nil {
 		c.logs.Publish(line.text)
 	}
 	writeLogFile(logger, line.text)

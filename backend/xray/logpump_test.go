@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/pasarguard/node/pkg/logstream"
 )
 
 func TestLogPumpKeepsOrder(t *testing.T) {
@@ -83,5 +85,38 @@ func TestLogPumpIgnoresLinesAfterClose(t *testing.T) {
 
 	if len(got) != 0 {
 		t.Fatalf("lines = %q", got)
+	}
+}
+
+// The pump of a stopped process can still be writing when the next Start resets the diagnostics.
+// Its lines must not set the new process's startup failure or land in its runtime tail.
+func TestPumpedLinesOfAnOldProcessAreIgnoredAfterRestart(t *testing.T) {
+	failure := "2026/02/21 [Error] Failed to listen TCP on 127.0.0.1:443"
+	core := &Core{logs: logstream.NewBuffer(10), runtimeLogs: newStartupLogRing(10)}
+
+	start := func(generation uint64) {
+		core.logGeneration.Store(generation)
+		core.runtimeMu.Lock()
+		core.runtimeLogs.reset()
+		core.runtimeGeneration = generation
+		core.runtimeMu.Unlock()
+		core.enableStartupDiagnostics(10, generation)
+	}
+
+	start(1)
+	start(2)
+	core.writePumpedLine(nil, 1, pumpedLine{text: failure, startup: true})
+	core.writePumpedLine(nil, 1, pumpedLine{text: "old runtime line"})
+
+	if got := core.LatestStartupFailure(); got != "" {
+		t.Fatalf("an old process set the startup failure: %q", got)
+	}
+	if tail := core.RuntimeLogTail(10); len(tail) != 0 {
+		t.Fatalf("old lines reached the runtime tail: %q", tail)
+	}
+
+	core.writePumpedLine(nil, 2, pumpedLine{text: failure, startup: true})
+	if got := core.LatestStartupFailure(); got != failure {
+		t.Fatalf("startup failure = %q, want the current process's line", got)
 	}
 }

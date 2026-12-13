@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	nodeLogger "github.com/pasarguard/node/logger"
@@ -37,12 +38,18 @@ type Core struct {
 	startupFailure            string
 	startupDiagnosticsEnabled bool
 	runtimeLogs               *startupLogRing
-	unixSocketPaths           []string
-	logger                    *nodeLogger.Logger
-	cancelFunc                context.CancelFunc
-	mu                        sync.Mutex
-	startupMu                 sync.RWMutex
-	runtimeMu                 sync.RWMutex
+	// Each Start gets a new log generation, so the log pump of a process that is gone
+	// cannot write into the diagnostics or the tail of the next one.
+	logGenerations    uint64 // guarded by mu
+	logGeneration     atomic.Uint64
+	startupGeneration uint64 // guarded by startupMu
+	runtimeGeneration uint64 // guarded by runtimeMu
+	unixSocketPaths   []string
+	logger            *nodeLogger.Logger
+	cancelFunc        context.CancelFunc
+	mu                sync.Mutex
+	startupMu         sync.RWMutex
+	runtimeMu         sync.RWMutex
 }
 
 func NewXRayCore(executablePath, assetsPath, configPath string, logBufferSize, startupLogTailSize int) (*Core, error) {
@@ -214,11 +221,16 @@ func (c *Core) Start(xConfig *Config, debugMode bool) error {
 		return errors.New("xray is started already")
 	}
 
+	c.logGenerations++
+	generation := c.logGenerations
+	c.logGeneration.Store(generation)
+
 	c.runtimeMu.Lock()
 	c.runtimeLogs.reset()
+	c.runtimeGeneration = generation
 	c.runtimeMu.Unlock()
 
-	c.EnableStartupDiagnostics(c.startupLogSize)
+	c.enableStartupDiagnostics(c.startupLogSize, generation)
 	c.setStartupLogPhase()
 
 	// Clean up any orphaned xray processes before starting new one
@@ -261,7 +273,7 @@ func (c *Core) Start(xConfig *Config, debugMode bool) error {
 		if line.stderr {
 			log.Printf("xray stderr: %s", line.text)
 		}
-		c.writePumpedLine(logger, line)
+		c.writePumpedLine(logger, generation, line)
 	})
 
 	// Xray prints Go panics and fatal runtime errors to stderr. Without this
