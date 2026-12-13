@@ -248,27 +248,37 @@ func (c *Core) Start(xConfig *Config, debugMode bool) error {
 		return err
 	}
 
-	// Xray prints Go panics and fatal runtime errors to stderr. Without this
-	// they were discarded and a crash only showed up as an exit status.
-	// os/exec copies into a non-file writer from its own goroutine and Wait
-	// returns after that copy ends, so the crash text is recorded before
-	// handleProcessExit runs. WaitDelay bounds the wait if a leftover child
-	// keeps the pipe open.
-	stderr := newStderrWriter(func(line string) {
-		log.Printf("xray stderr: %s", line)
-		c.recordProcessLog(line)
-	})
-	cmd.Stderr = stderr
-	cmd.WaitDelay = time.Second
-
 	// Create a new logger for this core instance
 	c.logger = nodeLogger.New(debugMode)
 	if err = c.logger.SetLogFile(accessFile, errorFile); err != nil {
 		return err
 	}
 
+	// Both pipe readers hand their lines to the pump, which writes them to the log
+	// sinks from its own goroutine, so a stalled log file cannot block Xray's output.
+	logger := c.logger
+	pump := newLogPump(logPumpSize, func(line pumpedLine) {
+		if line.stderr {
+			log.Printf("xray stderr: %s", line.text)
+		}
+		c.writePumpedLine(logger, line)
+	})
+
+	// Xray prints Go panics and fatal runtime errors to stderr. Without this
+	// they were discarded and a crash only showed up as an exit status.
+	// os/exec copies into a non-file writer from its own goroutine and Wait
+	// returns after that copy ends, so the crash text is queued before
+	// handleProcessExit runs. WaitDelay bounds the wait if a leftover child
+	// keeps the pipe open.
+	stderr := newStderrWriter(func(line string) {
+		pump.push(pumpedLine{text: line, stderr: true, startup: c.isStartupLogPhase()})
+	})
+	cmd.Stderr = stderr
+	cmd.WaitDelay = time.Second
+
 	cmd.Stdin = bytes.NewBuffer(bytesConfig)
 	if err = cmd.Start(); err != nil {
+		pump.closeAndWait(0)
 		return err
 	}
 	c.process = cmd
@@ -280,20 +290,31 @@ func (c *Core) Start(xConfig *Config, debugMode bool) error {
 	c.waitDone = make(chan struct{})
 	c.unixSocketPaths = socketPaths
 
+	ctxCore, cancel := context.WithCancel(context.Background())
+	c.cancelFunc = cancel
+
+	// Start capturing process logs
+	stdoutDone := make(chan struct{})
+	go func() {
+		defer close(stdoutDone)
+		c.captureProcessLogs(ctxCore, stdout, pump)
+	}()
+
 	// Wait for the process to exit to prevent zombie processes
 	waitDone := c.waitDone
 	go func() {
 		waitErr := cmd.Wait()
 		stderr.Flush()
+		// Wait closes the stdout pipe, so the reader ends right after it.
+		select {
+		case <-stdoutDone:
+		case <-time.After(logPumpDrainTimeout):
+		}
+		// Queued lines, the crash text among them, are written before the exit message.
+		pump.closeAndWait(logPumpDrainTimeout)
 		close(waitDone)
 		c.handleProcessExit(cmd, waitErr)
 	}()
-
-	ctxCore, cancel := context.WithCancel(context.Background())
-	c.cancelFunc = cancel
-
-	// Start capturing process logs
-	go c.captureProcessLogs(ctxCore, stdout)
 
 	return nil
 }
