@@ -213,7 +213,7 @@ func (t *trafficTracker) UserStats(username, link string, reset bool) *common.St
 	if !exists {
 		return response
 	}
-	response.Stats = append(response.Stats, buildTrafficStats(username, link, entry.delta(familyUsers))...)
+	response.Stats = appendTrafficStats(response.Stats, username, link, entry.delta(familyUsers))
 	if reset {
 		entry.Base[familyUsers] = entry.Current
 	}
@@ -231,7 +231,7 @@ func (t *trafficTracker) UsersStats(link string, reset bool) *common.StatRespons
 		if delta == (counters{}) {
 			continue
 		}
-		response.Stats = append(response.Stats, buildTrafficStats(username, link, delta)...)
+		response.Stats = appendTrafficStats(response.Stats, username, link, delta)
 		if reset {
 			entry.Base[familyUsers] = entry.Current
 		}
@@ -258,12 +258,11 @@ func (t *trafficTracker) AggregateStats(f statFamily, name, link string, reset b
 	if reset {
 		t.retired[f] = counters{}
 	}
-	response.Stats = append(response.Stats, buildTrafficStats(name, link, total)...)
+	response.Stats = appendTrafficStats(response.Stats, name, link, total)
 	return response
 }
 
-func buildTrafficStats(name, link string, traffic counters) []*common.Stat {
-	stats := make([]*common.Stat, 0, 2)
+func appendTrafficStats(stats []*common.Stat, name, link string, traffic counters) []*common.Stat {
 	if traffic.Up > 0 {
 		stats = append(stats, &common.Stat{Name: name, Type: "uplink", Link: link, Value: traffic.Up})
 	}

@@ -18,45 +18,53 @@ import (
 // credentials for. wireguardErr reports WireGuard settings that carry a key but
 // are invalid; the other accounts are still set up.
 func setupUserAccount(user *common.User) (settings api.ProxySettings, wireguardErr error) {
-	if user.GetProxies().GetVmess() != nil {
-		if vmessAccount, err := api.NewVmessAccount(user); err == nil {
-			settings.Vmess = vmessAccount
-		}
-	}
-
-	if user.GetProxies().GetVless() != nil {
-		if vlessAccount, err := api.NewVlessAccount(user); err == nil {
-			settings.Vless = vlessAccount
-		}
-	}
-
-	if user.GetProxies().GetTrojan() != nil {
-		settings.Trojan = api.NewTrojanAccount(user)
-	}
-
-	if user.GetProxies().GetShadowsocks() != nil {
-		settings.Shadowsocks = api.NewShadowsocksTcpAccount(user)
-		settings.Shadowsocks2022 = api.NewShadowsocksAccount(user)
-	}
-
-	if user.GetProxies().GetHysteria() != nil {
-		settings.Hysteria = api.NewHysteriaAccount(user)
-	}
-	if user.GetProxies().GetMasque() != nil {
-		settings.Masque = api.NewMasqueAccount(user)
-	}
-
-	// Panels send an empty WireGuard message for every user without WireGuard
-	// keys, so a message without a public key means no WireGuard account.
-	if user.GetProxies().GetWireguard().GetPublicKey() != "" {
-		if wgAccount, err := api.NewWireguardAccount(user); err == nil {
-			settings.Wireguard = wgAccount
-		} else {
+	for _, protocol := range []string{Vmess, Vless, Trojan, Shadowsocks, Hysteria, Masque, Wireguard} {
+		err := prepareAccount(user, protocol, &settings)
+		if protocol == Wireguard {
 			wireguardErr = err
 		}
 	}
-
 	return settings, wireguardErr
+}
+
+// Accounts are immutable after construction. Share them across a user's
+// inbounds, applying per-inbound adjustments on copies in inboundAccount.
+func prepareAccount(user *common.User, protocol string, settings *api.ProxySettings) error {
+	proxies := user.GetProxies()
+	var err error
+	switch protocol {
+	case Vmess:
+		if settings.Vmess == nil && proxies.GetVmess() != nil {
+			settings.Vmess, err = api.NewVmessAccount(user)
+		}
+	case Vless:
+		if settings.Vless == nil && proxies.GetVless() != nil {
+			settings.Vless, err = api.NewVlessAccount(user)
+		}
+	case Trojan:
+		if settings.Trojan == nil && proxies.GetTrojan() != nil {
+			settings.Trojan = api.NewTrojanAccount(user)
+		}
+	case Shadowsocks:
+		if settings.Shadowsocks == nil && proxies.GetShadowsocks() != nil {
+			settings.Shadowsocks = api.NewShadowsocksTcpAccount(user)
+			settings.Shadowsocks2022 = api.NewShadowsocksAccount(user)
+		}
+	case Hysteria:
+		if settings.Hysteria == nil && proxies.GetHysteria() != nil {
+			settings.Hysteria = api.NewHysteriaAccount(user)
+		}
+	case Masque:
+		if settings.Masque == nil && proxies.GetMasque() != nil {
+			settings.Masque = api.NewMasqueAccount(user)
+		}
+	case Wireguard:
+		// The panel sends an empty message for users without WireGuard keys.
+		if settings.Wireguard == nil && proxies.GetWireguard().GetPublicKey() != "" {
+			settings.Wireguard, err = api.NewWireguardAccount(user)
+		}
+	}
+	return err
 }
 
 func inboundFlow(inbound *Inbound) string {
@@ -153,63 +161,68 @@ func checkShadowsocks2022(method string, account api.ShadowsocksAccount) api.Sha
 }
 
 func isActiveInbound(inbound *Inbound, inbounds []string, settings api.ProxySettings) (api.Account, bool) {
-	if slices.Contains(inbounds, inbound.Tag) {
-		switch inbound.Protocol {
-		case Vless:
-			if settings.Vless == nil {
-				return nil, false
-			}
-			return settings.Vless, true
+	if !slices.Contains(inbounds, inbound.Tag) {
+		return nil, false
+	}
+	return inboundAccount(inbound, settings)
+}
 
-		case Vmess:
-			if settings.Vmess == nil {
-				return nil, false
-			}
-			return settings.Vmess, true
-
-		case Trojan:
-			if settings.Trojan == nil {
-				return nil, false
-			}
-			return settings.Trojan, true
-
-		case Shadowsocks:
-			method, ok := inbound.Settings["method"].(string)
-			if ok && strings.HasPrefix(method, "2022-blake3") {
-				if settings.Shadowsocks2022 == nil {
-					return nil, false
-				}
-				account := checkShadowsocks2022(method, *settings.Shadowsocks2022)
-
-				return &account, true
-			}
-			if settings.Shadowsocks == nil {
-				return nil, false
-			}
-			return settings.Shadowsocks, true
-
-		case Hysteria:
-			if settings.Hysteria == nil {
-				return nil, false
-			}
-			return settings.Hysteria, true
-
-		case Masque:
-			if settings.Masque == nil {
-				return nil, false
-			}
-			return settings.Masque, true
-
-		case Wireguard:
-			if settings.Wireguard == nil {
-				return nil, false
-			}
-			account, ok := inbound.wireguardAccountForInbound(settings.Wireguard)
-			if !ok {
-				return nil, false
-			}
-			return account, true
+func inboundAccount(inbound *Inbound, settings api.ProxySettings) (api.Account, bool) {
+	switch inbound.Protocol {
+	case Vless:
+		if settings.Vless == nil {
+			return nil, false
 		}
+		return settings.Vless, true
+
+	case Vmess:
+		if settings.Vmess == nil {
+			return nil, false
+		}
+		return settings.Vmess, true
+
+	case Trojan:
+		if settings.Trojan == nil {
+			return nil, false
+		}
+		return settings.Trojan, true
+
+	case Shadowsocks:
+		method, ok := inbound.Settings["method"].(string)
+		if ok && strings.HasPrefix(method, "2022-blake3") {
+			if settings.Shadowsocks2022 == nil {
+				return nil, false
+			}
+			account := checkShadowsocks2022(method, *settings.Shadowsocks2022)
+
+			return &account, true
+		}
+		if settings.Shadowsocks == nil {
+			return nil, false
+		}
+		return settings.Shadowsocks, true
+
+	case Hysteria:
+		if settings.Hysteria == nil {
+			return nil, false
+		}
+		return settings.Hysteria, true
+
+	case Masque:
+		if settings.Masque == nil {
+			return nil, false
+		}
+		return settings.Masque, true
+
+	case Wireguard:
+		if settings.Wireguard == nil {
+			return nil, false
+		}
+		account, ok := inbound.wireguardAccountForInbound(settings.Wireguard)
+		if !ok {
+			return nil, false
+		}
+		return account, true
 	}
 	return nil, false
 }
@@ -307,12 +320,11 @@ func (x *Xray) SyncUsers(ctx context.Context, users []*common.User) error {
 		return err
 	}
 
-	candidate, err := x.config.Clone()
+	candidate, err := x.config.cloneForSync(users)
 	if err != nil {
 		return err
 	}
 
-	candidate.syncUsers(users)
 	return x.applyConfigWithRestart(ctx, candidate)
 }
 

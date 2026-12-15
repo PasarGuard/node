@@ -150,3 +150,14 @@ func (ps *PeerStore) GetEmailMap() map[string]string {
 	}
 	return snapshot
 }
+
+// The sampler holds syncMu across the batch so peer ownership cannot change.
+func (ps *PeerStore) emailForKey(key string) (string, bool) {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	peer, ok := ps.peers[key]
+	if !ok {
+		return "", false
+	}
+	return peer.Email, true
+}

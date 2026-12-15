@@ -64,15 +64,66 @@ type Inbound struct {
 }
 
 func (c *Config) syncUsers(users []*common.User) {
-	for _, i := range c.InboundConfigs {
-		if i.exclude {
-			continue
+	// Build replacement maps privately, publishing each one under its inbound
+	// lock. Never mutate the accounts visible to concurrent serialization.
+	type target struct {
+		inbound *Inbound
+		clients map[string]api.Account
+		count   int
+		last    int
+	}
+	byTag := make(map[string][]*target, len(c.InboundConfigs))
+	for _, inbound := range c.InboundConfigs {
+		if !inbound.exclude {
+			byTag[inbound.Tag] = append(byTag[inbound.Tag], &target{inbound: inbound})
 		}
-		i.syncUsers(users)
+	}
+	// Repeated tags count once per user. Do not retain assignment slices.
+	for index, user := range users {
+		for _, tag := range user.GetInbounds() {
+			for _, t := range byTag[tag] {
+				if t.last != index+1 {
+					t.count++
+					t.last = index + 1
+				}
+			}
+		}
+	}
+	for _, targets := range byTag {
+		for _, t := range targets {
+			t.clients = make(map[string]api.Account, t.count)
+			t.last = 0
+		}
+	}
+	for index, user := range users {
+		var settings api.ProxySettings
+		for _, tag := range user.GetInbounds() {
+			for _, t := range byTag[tag] {
+				if t.last == index+1 {
+					continue
+				}
+				t.last = index + 1
+				if err := prepareAccount(user, t.inbound.Protocol, &settings); err != nil {
+					log.Println("error for user", user.GetEmail(), ":", err)
+					continue
+				}
+				if account, ok := inboundAccount(t.inbound, settings); ok {
+					t.clients[user.GetEmail()] = account
+				}
+			}
+		}
+	}
+	for _, targets := range byTag {
+		for _, t := range targets {
+			t.inbound.mu.Lock()
+			t.inbound.clients = t.clients
+			t.inbound.mu.Unlock()
+		}
 	}
 }
 
 type inboundUpdate struct {
+	assignedAt     int // 1-based user index, zero means unassigned
 	accounts       []api.Account
 	removeEmailSet map[string]struct{}
 }
@@ -102,21 +153,35 @@ func (c *Config) buildInboundUpdates(users []*common.User) (map[string]*Inbound,
 		inboundByTag[inbound.Tag] = inbound
 	}
 
+	type target struct {
+		inbound *Inbound
+		update  *inboundUpdate
+	}
+	targets := make([]target, 0, len(inboundByTag))
 	updates := make(map[string]*inboundUpdate, len(inboundByTag))
-	for tag := range inboundByTag {
+	for tag, inbound := range inboundByTag {
 		updates[tag] = &inboundUpdate{
 			removeEmailSet: make(map[string]struct{}),
 		}
+		targets = append(targets, target{inbound, updates[tag]})
 	}
 
-	for _, user := range users {
-		settings, _ := setupUserAccount(user)
-		userInbounds := user.GetInbounds()
+	for index, user := range users {
+		var settings api.ProxySettings
+		for _, tag := range user.GetInbounds() {
+			if update := updates[tag]; update != nil {
+				update.assignedAt = index + 1
+			}
+		}
 		userEmail := user.GetEmail()
 
-		for tag, inbound := range inboundByTag {
-			account, isActive := isActiveInbound(inbound, userInbounds, settings)
-			update := updates[tag]
+		for _, target := range targets {
+			inbound, update := target.inbound, target.update
+			var account api.Account
+			var isActive bool
+			if update.assignedAt == index+1 && prepareAccount(user, inbound.Protocol, &settings) == nil {
+				account, isActive = inboundAccount(inbound, settings)
+			}
 			if isActive {
 				update.accounts = append(update.accounts, account)
 			} else {
@@ -137,120 +202,6 @@ func (c *Config) updateUsers(users []*common.User) {
 			removeEmails = append(removeEmails, email)
 		}
 		inbound.updateUsers(update.accounts, removeEmails)
-	}
-}
-
-func (i *Inbound) syncUsers(users []*common.User) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-
-	// Clear existing clients map
-	i.clients = make(map[string]api.Account)
-
-	switch i.Protocol {
-	case Vmess:
-		for _, user := range users {
-			if user.GetProxies().GetVmess() == nil {
-				continue
-			}
-			if slices.Contains(user.Inbounds, i.Tag) {
-				account, err := api.NewVmessAccount(user)
-				if err != nil {
-					log.Println("error for user", user.GetEmail(), ":", err)
-					continue
-				}
-				i.clients[user.GetEmail()] = account
-			}
-		}
-
-	case Vless:
-		for _, user := range users {
-			if user.GetProxies().GetVless() == nil {
-				continue
-			}
-			if slices.Contains(user.Inbounds, i.Tag) {
-				account, err := api.NewVlessAccount(user)
-				if err != nil {
-					log.Println("error for user", user.GetEmail(), ":", err)
-					continue
-				}
-				i.clients[user.GetEmail()] = account
-			}
-		}
-
-	case Trojan:
-		for _, user := range users {
-			if user.GetProxies().GetTrojan() == nil {
-				continue
-			}
-			if slices.Contains(user.Inbounds, i.Tag) {
-				i.clients[user.GetEmail()] = api.NewTrojanAccount(user)
-			}
-		}
-
-	case Shadowsocks:
-		method, methodOk := i.Settings["method"].(string)
-		if methodOk && strings.HasPrefix(method, "2022-blake3") {
-			for _, user := range users {
-				if user.GetProxies().GetShadowsocks() == nil {
-					continue
-				}
-				if slices.Contains(user.Inbounds, i.Tag) {
-					account := api.NewShadowsocksAccount(user)
-					newAccount := checkShadowsocks2022(method, *account)
-					i.clients[user.GetEmail()] = &newAccount
-				}
-			}
-		} else {
-			for _, user := range users {
-				if user.GetProxies().GetShadowsocks() == nil {
-					continue
-				}
-				if slices.Contains(user.Inbounds, i.Tag) {
-					i.clients[user.GetEmail()] = api.NewShadowsocksTcpAccount(user)
-				}
-			}
-		}
-
-	case Hysteria:
-		for _, user := range users {
-			if user.GetProxies().GetHysteria() == nil {
-				continue
-			}
-			if slices.Contains(user.Inbounds, i.Tag) {
-				i.clients[user.GetEmail()] = api.NewHysteriaAccount(user)
-			}
-		}
-
-	case Masque:
-		for _, user := range users {
-			if user.GetProxies().GetMasque() == nil {
-				continue
-			}
-			if slices.Contains(user.Inbounds, i.Tag) {
-				if account := api.NewMasqueAccount(user); account != nil {
-					i.clients[user.GetEmail()] = account
-				}
-			}
-		}
-
-	case Wireguard:
-		for _, user := range users {
-			// No public key means no WireGuard account, as in setupUserAccount.
-			if user.GetProxies().GetWireguard().GetPublicKey() == "" {
-				continue
-			}
-			if slices.Contains(user.Inbounds, i.Tag) {
-				account, err := api.NewWireguardAccount(user)
-				if err != nil {
-					log.Println("error for user", user.GetEmail(), ":", err)
-					continue
-				}
-				if filtered, ok := i.wireguardAccountForInbound(account); ok {
-					i.clients[filtered.GetEmail()] = filtered
-				}
-			}
-		}
 	}
 }
 

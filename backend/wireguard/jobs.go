@@ -73,29 +73,28 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool) {
 
 	activeHandshakeCutoff := time.Now().Add(-onlineActivityThreshold)
 
-	emailByKey := wg.peerStore.GetEmailMap()
-	samples := make([]stats.Sample, 0, len(device.Peers))
-
-	for _, peer := range device.Peers {
-		select {
-		case <-ctx.Done():
+	// Size the batch by recent handshakes, even on mostly idle devices.
+	active := 0
+	for i := range device.Peers {
+		last := device.Peers[i].LastHandshakeTime
+		if !last.IsZero() && (beforeReset || !last.Before(activeHandshakeCutoff)) {
+			active++
+		}
+	}
+	samples := make([]stats.Sample, 0, active)
+	for i := range device.Peers {
+		if ctx.Err() != nil {
 			return
-		default:
 		}
-
-		if peer.LastHandshakeTime.IsZero() {
-			continue // never connected
+		peer := &device.Peers[i]
+		if peer.LastHandshakeTime.IsZero() || (!beforeReset && peer.LastHandshakeTime.Before(activeHandshakeCutoff)) {
+			continue
 		}
-		if !beforeReset && peer.LastHandshakeTime.Before(activeHandshakeCutoff) {
-			continue // stale/offline peer
-		}
-
 		peerKey := peer.PublicKey.String()
-		email, ok := emailByKey[peerKey]
+		email, ok := wg.peerStore.emailForKey(peerKey)
 		if !ok {
-			continue // unknown peer, skip
+			continue
 		}
-
 		endpointIP := ""
 		if peer.Endpoint != nil {
 			endpointIP = peer.Endpoint.IP.String()

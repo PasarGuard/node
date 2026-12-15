@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/pasarguard/node/backend/xray/api"
+	"github.com/pasarguard/node/common"
 )
 
 func cloneAccount(account api.Account) api.Account {
@@ -48,6 +49,21 @@ func cloneClients(clients map[string]api.Account) map[string]api.Account {
 }
 
 func (c *Config) Clone() (*Config, error) {
+	return c.clone(false)
+}
+
+// A full sync replaces every managed client map. Keep excluded inbounds
+// intact and leave the live configuration untouched for rollback.
+func (c *Config) cloneForSync(users []*common.User) (*Config, error) {
+	candidate, err := c.clone(true)
+	if err != nil {
+		return nil, err
+	}
+	candidate.syncUsers(users)
+	return candidate, nil
+}
+
+func (c *Config) clone(replaceUsers bool) (*Config, error) {
 	if c == nil {
 		return nil, fmt.Errorf("xray config is nil")
 	}
@@ -82,7 +98,9 @@ func (c *Config) Clone() (*Config, error) {
 
 		original.mu.RLock()
 		inbound.exclude = original.exclude
-		inbound.clients = cloneClients(original.clients)
+		if !replaceUsers || original.exclude {
+			inbound.clients = cloneClients(original.clients)
+		}
 		original.mu.RUnlock()
 	}
 

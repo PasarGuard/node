@@ -359,3 +359,55 @@ func TestUserSyncsSkipInboundsThatCannotHoldUsers(t *testing.T) {
 	}
 	assertOperations(t, service.take(), operations("vless:remove"))
 }
+
+func TestCloneForSyncKeepsRollbackAndExcludedUsers(t *testing.T) {
+	managed := &Inbound{Tag: "managed", Protocol: Trojan}
+	manual := &Inbound{Tag: "manual", Protocol: Trojan}
+	cfg := &Config{InboundConfigs: []*Inbound{managed, manual}}
+	cfg.syncUsers([]*common.User{recordingUser("old", "managed", "manual")})
+	manual.exclude = true
+	users := []*common.User{recordingUser("new", "managed", "managed", "manual"), recordingUser("other", "unknown")}
+	next, err := cfg.cloneForSync(users)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(managed.clients) != 1 || managed.clients["old"] == nil {
+		t.Fatal("live users were changed")
+	}
+	if got := next.InboundConfigs[0].clients; len(got) != 1 || got["new"] == nil {
+		t.Fatal("managed users were not replaced")
+	}
+	if got := next.InboundConfigs[1].clients; len(got) != 1 || got["old"] == nil || got["old"] == manual.clients["old"] {
+		t.Fatal("manual user not preserved independently")
+	}
+	_, updates := cfg.buildInboundUpdates(users)
+	update := updates["managed"]
+	if len(updates) != 1 || len(update.accounts) != 1 || update.accounts[0].GetEmail() != "new" {
+		t.Fatal("unexpected delta assignments")
+	}
+	if _, ok := update.removeEmailSet["other"]; !ok {
+		t.Fatal("missing removal for unassigned user")
+	}
+}
+
+func TestFullSyncSharedAccountsRespectInboundOverrides(t *testing.T) {
+	a := &Inbound{Tag: "a", Protocol: Vless, Settings: map[string]any{"flow": "override"}}
+	b := &Inbound{Tag: "b", Protocol: Vless}
+	cfg := &Config{InboundConfigs: []*Inbound{a, b}}
+	user := recordingUser("alice", "a", "b")
+	cfg.syncUsers([]*common.User{user})
+	original := b.clients["alice"]
+	if original == nil || a.clients["alice"] != original {
+		t.Fatal("expected a shared VLESS account")
+	}
+	if got := accountForAPI(a, original).(*api.VlessAccount).Flow; got != "override" {
+		t.Fatalf("override flow = %q", got)
+	}
+	if got := accountForAPI(b, original).(*api.VlessAccount).Flow; got != user.GetProxies().GetVless().GetFlow() {
+		t.Fatalf("shared flow changed to %q", got)
+	}
+	a.removeUser("alice")
+	if b.clients["alice"] != original {
+		t.Fatal("removal affected another inbound")
+	}
+}

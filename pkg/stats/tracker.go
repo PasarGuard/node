@@ -118,8 +118,7 @@ func (st *Tracker) GetStats(_ context.Context, keys []string, reset bool) *commo
 		tx := entry.CurrentTx - entry.BaseTx
 
 		// Skip zero-delta entries
-		stats := buildDeltaStats(entry.Email, key, rx, tx)
-		response.Stats = append(response.Stats, stats...)
+		response.Stats = appendDeltaStats(response.Stats, entry.Email, key, rx, tx)
 
 		if reset {
 			entry.BaseRx = entry.CurrentRx
@@ -152,8 +151,7 @@ func (st *Tracker) GetUsersStats(_ context.Context, reset bool) *common.StatResp
 		tx := entry.CurrentTx - entry.BaseTx
 
 		// Skip zero-delta entries
-		stats := buildDeltaStats(entry.Email, key, rx, tx)
-		response.Stats = append(response.Stats, stats...)
+		response.Stats = appendDeltaStats(response.Stats, entry.Email, key, rx, tx)
 
 		if reset {
 			entry.BaseRx = entry.CurrentRx

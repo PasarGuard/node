@@ -34,6 +34,35 @@ func cachedCPUCores() (uint64, error) {
 }
 
 func GetSystemStats(ctx context.Context) (*common.SystemStatsResponse, error) {
+	var sampler Sampler
+	return sampler.Sample(ctx)
+}
+
+// Sampler tracks consecutive readings for one polling loop. Its zero value is
+// ready for use. The first call waits for a one-second baseline.
+type Sampler struct {
+	previous counters
+}
+
+type counters struct {
+	at      time.Time
+	cpu     []cpu.TimesStat
+	network []net.IOCountersStat
+}
+
+func readCounters(ctx context.Context) (counters, error) {
+	times, err := cpu.TimesWithContext(ctx, false)
+	if err != nil {
+		return counters{}, err
+	}
+	network, err := net.IOCountersWithContext(ctx, true)
+	if err != nil {
+		return counters{}, err
+	}
+	return counters{time.Now(), times, network}, nil
+}
+
+func (s *Sampler) Sample(ctx context.Context) (*common.SystemStatsResponse, error) {
 	stats := &common.SystemStatsResponse{}
 	if err := ctx.Err(); err != nil {
 		return stats, err
@@ -52,34 +81,35 @@ func GetSystemStats(ctx context.Context) (*common.SystemStatsResponse, error) {
 	}
 	stats.CpuCores = cores
 
-	cpuFirst, err := cpu.Times(false)
+	first := s.previous
+	if first.at.IsZero() {
+		first, err = readCounters(ctx)
+		if err != nil {
+			return stats, err
+		}
+		if err = waitSample(ctx, sampleInterval); err != nil {
+			return stats, err
+		}
+	}
+	second, err := readCounters(ctx)
 	if err != nil {
 		return stats, err
 	}
-	netFirst, err := net.IOCounters(true)
-	if err != nil {
-		return stats, err
+	s.previous = second
+	if len(first.cpu) > 0 && len(second.cpu) > 0 {
+		stats.CpuUsage = cpuPercent(first.cpu[0], second.cpu[0])
 	}
-
-	if err := waitSample(ctx, sampleInterval); err != nil {
-		return stats, err
-	}
-
-	cpuSecond, err := cpu.Times(false)
-	if err != nil {
-		return stats, err
-	}
-	netSecond, err := net.IOCounters(true)
-	if err != nil {
-		return stats, err
-	}
-
-	if len(cpuFirst) > 0 && len(cpuSecond) > 0 {
-		stats.CpuUsage = cpuPercent(cpuFirst[0], cpuSecond[0])
-	}
-	stats.IncomingBandwidthSpeed, stats.OutgoingBandwidthSpeed = bandwidthDelta(netFirst, netSecond)
-
+	stats.IncomingBandwidthSpeed, stats.OutgoingBandwidthSpeed = bandwidthRate(first, second)
 	return stats, nil
+}
+
+func bandwidthRate(first, second counters) (uint64, uint64) {
+	seconds := second.at.Sub(first.at).Seconds()
+	if seconds <= 0 {
+		return 0, 0
+	}
+	rx, tx := bandwidthDelta(first.network, second.network)
+	return uint64(math.Round(float64(rx) / seconds)), uint64(math.Round(float64(tx) / seconds))
 }
 
 func waitSample(ctx context.Context, d time.Duration) error {
