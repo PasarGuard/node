@@ -377,8 +377,9 @@ func (c *Controller) recordSystemStats(ctx context.Context) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	var sampler sysstats.Sampler
 	collect := func() {
-		stats, err := sysstats.GetSystemStats(ctx)
+		stats, err := sampler.Sample(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return

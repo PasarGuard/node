@@ -47,7 +47,7 @@ func (m *MTProto) GetStats(ctx context.Context, request *common.StatRequest) (*c
 	// A failed read (telemt restarting, say) answers empty rather than
 	// failing the panel poll. The tracker keeps the unreported traffic for
 	// the next read that works.
-	if _, err := m.refreshStats(ctx); err != nil {
+	if _, err := m.refreshStats(ctx); err != nil || ctx.Err() != nil {
 		return &common.StatResponse{Stats: []*common.Stat{}}, nil
 	}
 
@@ -171,10 +171,16 @@ func (m *MTProto) GetSysStats(_ context.Context) (*common.BackendStatsResponse, 
 // order telemt produced them, and callers within statsSnapshotMaxAge of the
 // last refresh share its outcome. It never takes syncMu.
 func (m *MTProto) refreshStats(ctx context.Context) (trafficSnapshot, error) {
-	m.refreshMu.Lock()
+	if err := m.refreshMu.LockContext(ctx, nil); err != nil {
+		return trafficSnapshot{}, err
+	}
 	defer m.refreshMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return trafficSnapshot{}, err
+	}
 
-	if !m.refresh.at.IsZero() && m.statsNow().Sub(m.refresh.at) < statsSnapshotMaxAge {
+	if !m.refresh.at.IsZero() && m.statsNow().Sub(m.refresh.at) < statsSnapshotMaxAge &&
+		m.refresh.snapshot.Generation == m.process.Generation() {
 		return m.refresh.snapshot, m.refresh.err
 	}
 
@@ -187,7 +193,7 @@ func (m *MTProto) refreshStats(ctx context.Context) (trafficSnapshot, error) {
 			return trafficSnapshot{}, err
 		}
 		m.logRefreshErrorLocked(now, err)
-		m.refresh.at, m.refresh.snapshot, m.refresh.err = now, trafficSnapshot{}, err
+		m.refresh.at, m.refresh.snapshot, m.refresh.err = now, trafficSnapshot{Generation: m.process.Generation()}, err
 		return trafficSnapshot{}, err
 	}
 

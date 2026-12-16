@@ -10,53 +10,66 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/backend/xray/api"
 	"github.com/pasarguard/node/common"
 )
 
-// setupUserAccount builds the user's account for every protocol it has usable
-// credentials for. wireguardErr reports WireGuard settings that carry a key but
-// are invalid; the other accounts are still set up.
-func setupUserAccount(user *common.User) (settings api.ProxySettings, wireguardErr error) {
-	if user.GetProxies().GetVmess() != nil {
-		if vmessAccount, err := api.NewVmessAccount(user); err == nil {
-			settings.Vmess = vmessAccount
+// Keep validation errors per protocol so a malformed credential cannot
+// revoke a live account or prevent unrelated inbounds from syncing.
+func setupUserAccount(user *common.User) (settings api.ProxySettings, invalid map[string]error) {
+	for _, protocol := range []string{Vmess, Vless, Trojan, Shadowsocks, Hysteria, Masque, Wireguard} {
+		if err := prepareAccount(user, protocol, &settings); err != nil {
+			if invalid == nil {
+				invalid = make(map[string]error)
+			}
+			invalid[protocol] = err
 		}
 	}
+	return settings, invalid
+}
 
-	if user.GetProxies().GetVless() != nil {
-		if vlessAccount, err := api.NewVlessAccount(user); err == nil {
-			settings.Vless = vlessAccount
+// Accounts are immutable after construction. Share them across a user's
+// inbounds, applying per-inbound adjustments on copies in inboundAccount.
+func prepareAccount(user *common.User, protocol string, settings *api.ProxySettings) error {
+	proxies := user.GetProxies()
+	var err error
+	switch protocol {
+	case Vmess:
+		if settings.Vmess == nil && proxies.GetVmess() != nil {
+			settings.Vmess, err = api.NewVmessAccount(user)
+		}
+	case Vless:
+		if settings.Vless == nil && proxies.GetVless() != nil {
+			settings.Vless, err = api.NewVlessAccount(user)
+		}
+	case Trojan:
+		if settings.Trojan == nil && proxies.GetTrojan() != nil {
+			settings.Trojan = api.NewTrojanAccount(user)
+		}
+	case Shadowsocks:
+		if settings.Shadowsocks == nil && proxies.GetShadowsocks() != nil {
+			settings.Shadowsocks = api.NewShadowsocksTcpAccount(user)
+			settings.Shadowsocks2022 = api.NewShadowsocksAccount(user)
+		}
+	case Hysteria:
+		if settings.Hysteria == nil && proxies.GetHysteria() != nil {
+			settings.Hysteria = api.NewHysteriaAccount(user)
+		}
+	case Masque:
+		if settings.Masque == nil && proxies.GetMasque() != nil {
+			settings.Masque = api.NewMasqueAccount(user)
+		}
+	case Wireguard:
+		// The panel sends an empty message for users without WireGuard keys.
+		if settings.Wireguard == nil && proxies.GetWireguard().GetPublicKey() != "" {
+			settings.Wireguard, err = api.NewWireguardAccount(user)
 		}
 	}
-
-	if user.GetProxies().GetTrojan() != nil {
-		settings.Trojan = api.NewTrojanAccount(user)
-	}
-
-	if user.GetProxies().GetShadowsocks() != nil {
-		settings.Shadowsocks = api.NewShadowsocksTcpAccount(user)
-		settings.Shadowsocks2022 = api.NewShadowsocksAccount(user)
-	}
-
-	if user.GetProxies().GetHysteria() != nil {
-		settings.Hysteria = api.NewHysteriaAccount(user)
-	}
-	if user.GetProxies().GetMasque() != nil {
-		settings.Masque = api.NewMasqueAccount(user)
-	}
-
-	// Panels send an empty WireGuard message for every user without WireGuard
-	// keys, so a message without a public key means no WireGuard account.
-	if user.GetProxies().GetWireguard().GetPublicKey() != "" {
-		if wgAccount, err := api.NewWireguardAccount(user); err == nil {
-			settings.Wireguard = wgAccount
-		} else {
-			wireguardErr = err
-		}
-	}
-
-	return settings, wireguardErr
+	return err
 }
 
 func inboundFlow(inbound *Inbound) string {
@@ -153,63 +166,68 @@ func checkShadowsocks2022(method string, account api.ShadowsocksAccount) api.Sha
 }
 
 func isActiveInbound(inbound *Inbound, inbounds []string, settings api.ProxySettings) (api.Account, bool) {
-	if slices.Contains(inbounds, inbound.Tag) {
-		switch inbound.Protocol {
-		case Vless:
-			if settings.Vless == nil {
-				return nil, false
-			}
-			return settings.Vless, true
+	if !slices.Contains(inbounds, inbound.Tag) {
+		return nil, false
+	}
+	return inboundAccount(inbound, settings)
+}
 
-		case Vmess:
-			if settings.Vmess == nil {
-				return nil, false
-			}
-			return settings.Vmess, true
-
-		case Trojan:
-			if settings.Trojan == nil {
-				return nil, false
-			}
-			return settings.Trojan, true
-
-		case Shadowsocks:
-			method, ok := inbound.Settings["method"].(string)
-			if ok && strings.HasPrefix(method, "2022-blake3") {
-				if settings.Shadowsocks2022 == nil {
-					return nil, false
-				}
-				account := checkShadowsocks2022(method, *settings.Shadowsocks2022)
-
-				return &account, true
-			}
-			if settings.Shadowsocks == nil {
-				return nil, false
-			}
-			return settings.Shadowsocks, true
-
-		case Hysteria:
-			if settings.Hysteria == nil {
-				return nil, false
-			}
-			return settings.Hysteria, true
-
-		case Masque:
-			if settings.Masque == nil {
-				return nil, false
-			}
-			return settings.Masque, true
-
-		case Wireguard:
-			if settings.Wireguard == nil {
-				return nil, false
-			}
-			account, ok := inbound.wireguardAccountForInbound(settings.Wireguard)
-			if !ok {
-				return nil, false
-			}
-			return account, true
+func inboundAccount(inbound *Inbound, settings api.ProxySettings) (api.Account, bool) {
+	switch inbound.Protocol {
+	case Vless:
+		if settings.Vless == nil {
+			return nil, false
 		}
+		return settings.Vless, true
+
+	case Vmess:
+		if settings.Vmess == nil {
+			return nil, false
+		}
+		return settings.Vmess, true
+
+	case Trojan:
+		if settings.Trojan == nil {
+			return nil, false
+		}
+		return settings.Trojan, true
+
+	case Shadowsocks:
+		method, ok := inbound.Settings["method"].(string)
+		if ok && strings.HasPrefix(method, "2022-blake3") {
+			if settings.Shadowsocks2022 == nil {
+				return nil, false
+			}
+			account := checkShadowsocks2022(method, *settings.Shadowsocks2022)
+
+			return &account, true
+		}
+		if settings.Shadowsocks == nil {
+			return nil, false
+		}
+		return settings.Shadowsocks, true
+
+	case Hysteria:
+		if settings.Hysteria == nil {
+			return nil, false
+		}
+		return settings.Hysteria, true
+
+	case Masque:
+		if settings.Masque == nil {
+			return nil, false
+		}
+		return settings.Masque, true
+
+	case Wireguard:
+		if settings.Wireguard == nil {
+			return nil, false
+		}
+		account, ok := inbound.wireguardAccountForInbound(settings.Wireguard)
+		if !ok {
+			return nil, false
+		}
+		return account, true
 	}
 	return nil, false
 }
@@ -218,19 +236,85 @@ func wireguardPeerReplaced(current, next *api.WireguardAccount) bool {
 	return current.PublicKey != next.PublicKey || (current.PreSharedKey != "" && next.PreSharedKey == "")
 }
 
-func (i *Inbound) removeBeforeAdd(account api.Account) bool {
-	next, ok := account.(*api.WireguardAccount)
-	if !ok {
+// Xray returns ordinary application rejections as codes.Unknown.
+func addOutcomeUncertain(err error) bool {
+	switch status.Code(err) {
+	case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
 		return true
 	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
 
-	i.mu.RLock()
-	defer i.mu.RUnlock()
+// applyUser commits a live change only after Xray accepts it. The caller
+// holds syncMu, so the immutable previous account remains valid across RPCs.
+func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, next api.Account) error {
+	inbound.mu.RLock()
+	cached, known := inbound.clients[email]
+	previous, _ := committedAccount(cached).(*api.WireguardAccount)
+	inbound.mu.RUnlock()
 
-	// AddUser в Xray обновляет пир по публичному ключу: старый ключ остаётся авторизованным,
-	// а пустой PSK не затирает прежний, поэтому в этих случаях пир нужно удалить явно
-	current, ok := i.clients[next.GetEmail()].(*api.WireguardAccount)
-	return ok && wireguardPeerReplaced(current, next)
+	remove := true
+	if peer, ok := next.(*api.WireguardAccount); ok {
+		remove = known && (previous == nil || wireguardPeerReplaced(previous, peer))
+	}
+	if remove {
+		// Cleanup before a first grant is best effort. For replacements and
+		// revocations, a lost removal reply requires confirmation of absence.
+		required := next == nil || known
+		if err := x.handler.RemoveInboundUser(ctx, inbound.Tag, email); err != nil && required &&
+			(inbound.Protocol == Wireguard || !x.handler.InboundUserAbsent(ctx, inbound.Tag, email)) {
+			return fmt.Errorf("remove user %s from inbound %s: %w", email, inbound.Tag, err)
+		}
+	}
+	if next == nil {
+		inbound.removeUser(email)
+		return nil
+	}
+	if err := x.handler.AddInboundUser(ctx, inbound.Tag, accountForAPI(inbound, next)); err != nil {
+		// A successful removal is committed even if the replacement
+		// fails. Never reauthorize a revoked key. In-place WireGuard
+		// updates have no removal, so keep the previous peer on failure.
+		if remove {
+			inbound.removeUser(email)
+		} else if previous != nil && addOutcomeUncertain(err) {
+			inbound.markUncertain(previous)
+		}
+		return err
+	}
+	inbound.updateUser(next)
+	return nil
+}
+
+// revoke shares a bounded cleanup window across the request under syncMu.
+// Limit individual calls so a stalled removal cannot consume the entire window.
+func (x *Xray) revoke(ctx context.Context, inbound *Inbound, email string, deadline *time.Time) error {
+	if ctx.Err() == nil {
+		err := x.applyUser(ctx, inbound, email, nil)
+		if err == nil || ctx.Err() == nil {
+			return err
+		}
+	}
+	if deadline.IsZero() {
+		*deadline = time.Now().Add(5 * time.Second)
+	}
+	if remaining := time.Until(*deadline); remaining > 0 {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(remaining, time.Second))
+		defer cancel()
+		if err := x.applyUser(cleanup, inbound, email, nil); err == nil {
+			return nil
+		}
+	}
+	// Even when the live removal cannot finish, a restart must revoke access.
+	// WireGuard adds are keyed by public key. Remember to remove by email
+	// before a future grant so a still-live old key cannot survive rotation.
+	inbound.mu.Lock()
+	if inbound.Protocol == Wireguard && inbound.clients[email] != nil {
+		inbound.clients[email] = nil
+	} else if inbound.Protocol != Wireguard {
+		delete(inbound.clients, email)
+	}
+	inbound.mu.Unlock()
+	return ctx.Err()
 }
 
 func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
@@ -243,12 +327,13 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 		return err
 	}
 
-	proxySetting, wireguardErr := setupUserAccount(user)
+	proxySetting, invalid := setupUserAccount(user)
 
-	handler := x.handler
 	inbounds := x.config.InboundConfigs
 
 	var errMessage strings.Builder
+	var grantFailed, removalFailed bool
+	var deadline time.Time
 
 	userInbounds := user.GetInbounds()
 
@@ -257,42 +342,43 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 			continue
 		}
 
-		// Invalid WireGuard settings must not drop the live peer of an inbound
-		// the user stays on; its other inbounds are still applied.
-		if wireguardErr != nil && inbound.Protocol == Wireguard && slices.Contains(userInbounds, inbound.Tag) {
-			err := fmt.Errorf("wireguard user %s on inbound %s: %w", user.GetEmail(), inbound.Tag, wireguardErr)
+		if cause := invalid[inbound.Protocol]; cause != nil && slices.Contains(userInbounds, inbound.Tag) {
+			err := fmt.Errorf("%s user %s on inbound %s: %w", inbound.Protocol, user.GetEmail(), inbound.Tag, cause)
 			log.Println(err)
 			errMessage.WriteString("\n" + err.Error())
 			continue
 		}
 
 		account, isActive := isActiveInbound(inbound, userInbounds, proxySetting)
-		if isActive && inbound.hasAccount(account) {
-			continue
-		}
-
-		if isActive {
-			removeFirst := inbound.removeBeforeAdd(account)
-			if removeFirst {
-				if err := handler.RemoveInboundUser(ctx, inbound.Tag, user.GetEmail()); err != nil && inbound.Protocol == Wireguard {
-					return fmt.Errorf("failed to remove wireguard user %s from inbound %s: %w", user.GetEmail(), inbound.Tag, err)
+		if !isActive {
+			if err := x.revoke(ctx, inbound, user.GetEmail(), &deadline); err != nil {
+				removalFailed = true
+				if ctx.Err() == nil {
+					errMessage.WriteString("\n" + err.Error())
 				}
 			}
-			inbound.updateUser(account)
-			err := handler.AddInboundUser(ctx, inbound.Tag, accountForAPI(inbound, account))
-			if err != nil {
-				inbound.removeUser(user.GetEmail())
-				log.Println(err)
-				errMessage.WriteString("\n" + err.Error())
-			}
-		} else {
-			_ = handler.RemoveInboundUser(ctx, inbound.Tag, user.GetEmail())
-			inbound.removeUser(user.GetEmail())
+			continue
+		}
+		if ctx.Err() != nil || inbound.hasAccount(account) {
+			continue
+		}
+		if err := x.applyUser(ctx, inbound, user.GetEmail(), account); err != nil {
+			grantFailed = true
+			errMessage.WriteString("\n" + err.Error())
 		}
 	}
 
-	if errMessage.String() != "" {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if grantFailed {
 		return errors.New("failed to add user:" + errMessage.String())
+	}
+	if removalFailed {
+		return backend.UserRemovalError("failed to remove user:" + errMessage.String())
+	}
+	if errMessage.Len() != 0 {
+		return backend.UserValidationError("failed to add user:" + errMessage.String())
 	}
 	return nil
 }
@@ -307,12 +393,11 @@ func (x *Xray) SyncUsers(ctx context.Context, users []*common.User) error {
 		return err
 	}
 
-	candidate, err := x.config.Clone()
+	candidate, err := x.config.cloneForSync(users)
 	if err != nil {
 		return err
 	}
 
-	candidate.syncUsers(users)
 	return x.applyConfigWithRestart(ctx, candidate)
 }
 
@@ -373,43 +458,32 @@ func (x *Xray) UpdateUsers(ctx context.Context, users []*common.User) error {
 		return err
 	}
 
-	handler := x.handler
 	inboundByTag, updates := x.config.buildInboundUpdates(users)
 	var errMessage strings.Builder
 
+	var deadline time.Time
 	for tag, update := range updates {
-		removeEmails := make([]string, 0, len(update.removeEmailSet))
-		for email := range update.removeEmailSet {
-			removeEmails = append(removeEmails, email)
-		}
-
 		inbound := inboundByTag[tag]
-		accounts := inbound.changedAccounts(update.accounts)
-		removeFirst := make([]bool, len(accounts))
-		for n, account := range accounts {
-			removeFirst[n] = inbound.removeBeforeAdd(account)
-		}
-		inbound.updateUsers(nil, removeEmails)
-
-		for _, email := range removeEmails {
-			handler.RemoveInboundUser(ctx, tag, email)
-		}
-
-		for n, account := range accounts {
-			if removeFirst[n] {
-				if err := handler.RemoveInboundUser(ctx, tag, account.GetEmail()); err != nil && inbound.Protocol == Wireguard {
-					removeErr := fmt.Errorf("failed to remove wireguard user %s from inbound %s: %w", account.GetEmail(), tag, err)
-					log.Println(removeErr)
-					errMessage.WriteString("\n" + removeErr.Error())
-					continue
-				}
-			}
-			if err := handler.AddInboundUser(ctx, tag, accountForAPI(inbound, account)); err != nil {
-				inbound.removeUser(account.GetEmail())
-				log.Println(err)
+		for email := range update.removeEmailSet {
+			if err := x.revoke(ctx, inbound, email, &deadline); err != nil && ctx.Err() == nil {
 				errMessage.WriteString("\n" + err.Error())
-			} else {
-				inbound.updateUser(account)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for tag, update := range updates {
+		inbound := inboundByTag[tag]
+		for _, err := range update.errors {
+			errMessage.WriteString("\n" + err.Error())
+		}
+		for _, account := range inbound.changedAccounts(update.accounts) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := x.applyUser(ctx, inbound, account.GetEmail(), account); err != nil {
+				errMessage.WriteString("\n" + err.Error())
 			}
 		}
 	}
@@ -436,6 +510,12 @@ func (x *Xray) UpdateUsersAndRestart(ctx context.Context, users []*common.User) 
 		return err
 	}
 
-	candidate.updateUsers(users)
-	return x.applyConfigWithRestart(ctx, candidate)
+	hasUpdates, validationErr := candidate.updateUsers(users)
+	if validationErr != nil && !hasUpdates {
+		return validationErr
+	}
+	if err := x.applyConfigWithRestart(ctx, candidate); err != nil {
+		return err
+	}
+	return validationErr
 }

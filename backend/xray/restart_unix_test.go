@@ -355,3 +355,26 @@ func TestRestartHoldsUserSyncsUntilTheXrayAPIIsUp(t *testing.T) {
 		t.Fatalf("%d of %d removed user-inbound pairs are still accepted by xray", live, len(removed)*len(tags))
 	}
 }
+
+func TestRestartCandidateKeepsInvalidAccountAndRevokesOthers(t *testing.T) {
+	stats := &fakeStatsService{}
+	stats.healthy.Store(true)
+	x := newFakeCoreXray(t, stats)
+	x.config.InboundConfigs = []*Inbound{{Tag: "vless", Protocol: Vless, Settings: map[string]any{}}}
+	alice, bob := recordingUser("alice", "vless"), recordingUser("bob", "vless")
+	x.config.syncUsers([]*common.User{alice, bob})
+	alice.Proxies.Vless.Id = "bad"
+	bob.Inbounds = nil
+	if err := x.UpdateUsersAndRestart(t.Context(), []*common.User{alice}); err == nil || x.core.Started() {
+		t.Fatal("invalid input alone should not restart Xray")
+	}
+	if err := x.UpdateUsersAndRestart(t.Context(), []*common.User{alice, bob}); err == nil {
+		t.Fatal("expected invalid UUID error")
+	}
+	if _, ok := cachedClient(x, "vless", "alice"); !ok {
+		t.Fatal("lost valid account")
+	}
+	if _, ok := cachedClient(x, "vless", "bob"); ok {
+		t.Fatal("revocation skipped")
+	}
+}

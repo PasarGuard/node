@@ -10,20 +10,33 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
 	"github.com/pasarguard/node/controller"
 )
 
 func (s *Service) SyncUser(stream grpc.ClientStreamingServer[common.User, common.Empty]) error {
-	backend, err := s.backend()
+	back, err := s.backend()
 	if err != nil {
 		return err
 	}
 
+	return syncUserStream(stream, back.SyncUser)
+}
+
+func syncUserStream(stream grpc.ClientStreamingServer[common.User, common.Empty], syncUser func(context.Context, *common.User) error) error {
+	// Keep only the first user-specific failure while draining later updates.
+	var firstErr error
 	for {
 		user, err := stream.Recv()
-		if err != nil {
+		if err == io.EOF {
+			if firstErr != nil {
+				return firstErr
+			}
 			return stream.SendAndClose(&common.Empty{})
+		}
+		if err != nil {
+			return err
 		}
 
 		if user.GetEmail() == "" {
@@ -32,9 +45,16 @@ func (s *Service) SyncUser(stream grpc.ClientStreamingServer[common.User, common
 
 		log.Printf("Got user: %v", user.GetEmail())
 
-		if err = backend.SyncUser(stream.Context(), user); err != nil {
+		if err = syncUser(stream.Context(), user); err != nil {
 			log.Printf("Error syncing user: %v", err)
-			return status.Errorf(syncErrorCode(err), "failed to update user: %v", err)
+			switch err.(type) {
+			case backend.UserValidationError, backend.UserRemovalError:
+			default:
+				return status.Errorf(syncErrorCode(err), "failed to update user: %v", err)
+			}
+			if firstErr == nil {
+				firstErr = status.Errorf(syncErrorCode(err), "failed to update user: %v", err)
+			}
 		}
 	}
 }

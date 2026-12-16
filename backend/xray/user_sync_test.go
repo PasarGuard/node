@@ -11,8 +11,12 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/proxyman/command"
+	"github.com/xtls/xray-core/common/protocol"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/backend/xray/api"
 	"github.com/pasarguard/node/common"
 )
@@ -30,13 +34,17 @@ var recordingTags = []string{"vless", "vmess", "trojan", "ss", "ss2022", "hyster
 
 type recordingInboundService struct {
 	command.UnimplementedHandlerServiceServer
-	mu          sync.Mutex
-	operations  []string
-	failAdds    int
-	failRemoves int
+	mu             sync.Mutex
+	operations     []string
+	failAdds       int
+	failRemoves    int
+	cancelOnRemove context.CancelFunc
+	stallRetry     bool
+	addErr         error
+	lookup         *command.GetInboundUserResponse
 }
 
-func (s *recordingInboundService) AlterInbound(_ context.Context, request *command.AlterInboundRequest) (*command.AlterInboundResponse, error) {
+func (s *recordingInboundService) AlterInbound(ctx context.Context, request *command.AlterInboundRequest) (*command.AlterInboundResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -51,7 +59,18 @@ func (s *recordingInboundService) AlterInbound(_ context.Context, request *comma
 
 	if operation == "add" && s.failAdds > 0 {
 		s.failAdds--
+		if s.addErr != nil {
+			return nil, s.addErr
+		}
 		return nil, errors.New("add rejected")
+	}
+	if operation == "remove" && s.cancelOnRemove != nil {
+		s.cancelOnRemove()
+		s.cancelOnRemove = nil
+	} else if operation == "remove" && s.stallRetry {
+		s.stallRetry = false
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	if operation == "remove" && s.failRemoves > 0 {
 		s.failRemoves--
@@ -358,4 +377,248 @@ func TestUserSyncsSkipInboundsThatCannotHoldUsers(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertOperations(t, service.take(), operations("vless:remove"))
+}
+
+func TestCloneForSyncKeepsRollbackAndExcludedUsers(t *testing.T) {
+	managed := &Inbound{Tag: "managed", Protocol: Trojan}
+	manual := &Inbound{Tag: "manual", Protocol: Trojan}
+	cfg := &Config{InboundConfigs: []*Inbound{managed, manual}}
+	cfg.syncUsers([]*common.User{recordingUser("old", "managed", "manual")})
+	manual.exclude = true
+	users := []*common.User{recordingUser("new", "managed", "managed", "manual"), recordingUser("other", "unknown")}
+	next, err := cfg.cloneForSync(users)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(managed.clients) != 1 || managed.clients["old"] == nil {
+		t.Fatal("live users were changed")
+	}
+	if got := next.InboundConfigs[0].clients; len(got) != 1 || got["new"] == nil {
+		t.Fatal("managed users were not replaced")
+	}
+	if got := next.InboundConfigs[1].clients; len(got) != 1 || got["old"] == nil || got["old"] == manual.clients["old"] {
+		t.Fatal("manual user not preserved independently")
+	}
+	_, updates := cfg.buildInboundUpdates(users)
+	update := updates["managed"]
+	if len(updates) != 1 || len(update.accounts) != 1 || update.accounts[0].GetEmail() != "new" {
+		t.Fatal("unexpected delta assignments")
+	}
+	if _, ok := update.removeEmailSet["other"]; !ok {
+		t.Fatal("missing removal for unassigned user")
+	}
+}
+
+func TestFullSyncSharedAccountsRespectInboundOverrides(t *testing.T) {
+	a := &Inbound{Tag: "a", Protocol: Vless, Settings: map[string]any{"flow": "override"}}
+	b := &Inbound{Tag: "b", Protocol: Vless}
+	cfg := &Config{InboundConfigs: []*Inbound{a, b}}
+	user := recordingUser("alice", "a", "b")
+	cfg.syncUsers([]*common.User{user})
+	original := b.clients["alice"]
+	if original == nil || a.clients["alice"] != original {
+		t.Fatal("expected a shared VLESS account")
+	}
+	if got := accountForAPI(a, original).(*api.VlessAccount).Flow; got != "override" {
+		t.Fatalf("override flow = %q", got)
+	}
+	if got := accountForAPI(b, original).(*api.VlessAccount).Flow; got != user.GetProxies().GetVless().GetFlow() {
+		t.Fatalf("shared flow changed to %q", got)
+	}
+	a.removeUser("alice")
+	if b.clients["alice"] != original {
+		t.Fatal("removal affected another inbound")
+	}
+}
+
+func TestInvalidUUIDKeepsLiveAccount(t *testing.T) {
+	x, s := newRecordingXray(t)
+	user := recordingUser("alice", recordingTags...)
+	x.config.syncUsers([]*common.User{user})
+	user.Proxies.Vless.Id = "bad"
+	if err := x.SyncUser(t.Context(), user); err == nil {
+		t.Fatal("expected invalid UUID error")
+	}
+	assertOperations(t, s.take(), nil)
+	if _, ok := cachedClient(x, "vless", "alice"); !ok {
+		t.Fatal("lost valid VLESS account")
+	}
+}
+
+func (s *recordingInboundService) GetInboundUsers(_ context.Context, req *command.GetInboundUserRequest) (*command.GetInboundUserResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.operations = append(s.operations, req.Tag+":lookup:"+req.Email)
+	if s.lookup == nil {
+		return nil, errors.New("lookup failed")
+	}
+	return s.lookup, nil
+}
+
+func TestReconcileFailedRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		lookup *command.GetInboundUserResponse
+	}{
+		{"present", &command.GetInboundUserResponse{Users: []*protocol.User{{Email: "alice"}}}},
+		{"unconfirmed", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, s := newRecordingXray(t)
+			x.config.InboundConfigs = x.config.InboundConfigs[:1]
+			user := recordingUser("alice", "vless")
+			x.config.syncUsers([]*common.User{user})
+			user.Proxies.Vless.Flow = ""
+			s.lookup = tc.lookup
+			s.rejectNextRemove()
+			if err := x.SyncUser(t.Context(), user); err == nil || !strings.Contains(err.Error(), "remove rejected") {
+				t.Fatalf("expected removal error, got %v", err)
+			}
+			assertOrdered(t, s.takeOrdered(), "vless:remove", "vless:lookup:alice")
+			// Xray encodes a missing user as a nil entry in the filtered response.
+			s.mu.Lock()
+			s.lookup = &command.GetInboundUserResponse{Users: []*protocol.User{nil}}
+			s.mu.Unlock()
+			s.rejectNextRemove()
+			if err := x.UpdateUsers(t.Context(), []*common.User{user}); err != nil {
+				t.Fatal(err)
+			}
+			assertOrdered(t, s.takeOrdered(), "vless:remove", "vless:lookup:alice", "vless:add")
+		})
+	}
+}
+
+func TestWireguardAddOutcome(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unknown, codes.DeadlineExceeded, codes.Unavailable, codes.Canceled} {
+		t.Run(code.String(), func(t *testing.T) {
+			x, s := newWireguardXray(t)
+			original := wireguardUser("alice", wireguardKey(1), "")
+			x.config.syncUsers([]*common.User{original})
+			s.addErr = status.Error(code, "add failed")
+			s.rejectNextAdd()
+			if err := x.SyncUser(t.Context(), wireguardUser("alice", wireguardKey(1), "", "10.0.0.3/32")); err == nil {
+				t.Fatal("expected add failure")
+			}
+			assertOrdered(t, s.takeOrdered(), "wg:add")
+			old, _ := cachedClient(x, "wg", "alice")
+			if old == nil || x.config.InboundConfigs[0].hasAccount(old) != (code == codes.Unknown) {
+				t.Fatal("incorrect cached peer state")
+			}
+			if err := x.UpdateUsers(t.Context(), []*common.User{original}); err != nil {
+				t.Fatal(err)
+			}
+			if code == codes.Unknown {
+				assertOrdered(t, s.takeOrdered())
+			} else {
+				assertOrdered(t, s.takeOrdered(), "wg:add")
+			}
+			if err := x.SyncUser(t.Context(), original); err != nil {
+				t.Fatal(err)
+			}
+			assertOrdered(t, s.takeOrdered())
+		})
+	}
+}
+
+func TestInitialGrantSurvivesFailedCleanup(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		x, s := newRecordingXray(t)
+		x.config.InboundConfigs = x.config.InboundConfigs[:1]
+		user := recordingUser("alice", "vless")
+		s.rejectNextRemove()
+		var err error
+		if batch {
+			err = x.UpdateUsers(t.Context(), []*common.User{user})
+		} else {
+			err = x.SyncUser(t.Context(), user)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertOrdered(t, s.takeOrdered(), "vless:remove", "vless:add")
+		if err := x.SyncUser(t.Context(), user); err != nil {
+			t.Fatal(err)
+		}
+		assertOrdered(t, s.takeOrdered())
+	}
+}
+
+func TestUpdateUsersFinishesRevocationsAfterCancellation(t *testing.T) {
+	x, s := newRecordingXray(t)
+	x.config.InboundConfigs = x.config.InboundConfigs[:1]
+	x.config.syncUsers([]*common.User{recordingUser("alice", "vless"), recordingUser("bob", "vless")})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.cancelOnRemove = cancel
+	users := []*common.User{recordingUser("alice"), recordingUser("bob"), recordingUser("carol", "vless")}
+	if err := x.UpdateUsers(ctx, users); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	if got := s.take(); len(got) < 2 || slices.Contains(got, "vless:add") {
+		t.Fatalf("unexpected operations: %v", got)
+	}
+	if len(x.config.InboundConfigs[0].clients) != 0 {
+		t.Fatal("canceled batch left a revoked user in restart state")
+	}
+}
+
+func TestSyncUserContinuesRevocationsAfterCancellation(t *testing.T) {
+	x, s := newRecordingXray(t)
+	x.config.syncUsers([]*common.User{recordingUser("alice", recordingTags...)})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.cancelOnRemove = cancel
+	if err := x.SyncUser(ctx, recordingUser("alice")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	for _, inbound := range x.config.InboundConfigs {
+		if len(inbound.clients) != 0 {
+			t.Fatalf("%s still contains alice", inbound.Tag)
+		}
+	}
+}
+
+func TestStalledRemovalDoesNotBlockLaterRevocations(t *testing.T) {
+	x, s := newRecordingXray(t)
+	x.config.InboundConfigs = x.config.InboundConfigs[:1]
+	x.config.syncUsers([]*common.User{recordingUser("alice", "vless"), recordingUser("bob", "vless"), recordingUser("carol", "vless")})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.cancelOnRemove = cancel
+	s.stallRetry = true
+	if err := x.UpdateUsers(ctx, []*common.User{recordingUser("alice"), recordingUser("bob"), recordingUser("carol")}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	if len(x.config.InboundConfigs[0].clients) != 0 || len(s.take()) < 3 {
+		t.Fatal("outstanding revocations skipped")
+	}
+}
+
+func TestExpiredCleanupExcludesPeerFromRestart(t *testing.T) {
+	x, s := newWireguardXray(t)
+	x.config.syncUsers([]*common.User{wireguardUser("alice", wireguardKey(1), "")})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired := time.Now().Add(-time.Second)
+	inbound := x.config.InboundConfigs[0]
+	if !errors.Is(x.revoke(ctx, inbound, "alice", &expired), context.Canceled) {
+		t.Fatal("expected cancellation")
+	}
+	if peers := snapshotInboundForSerialization(inbound).Settings["peers"].([]*api.WireguardAccount); len(peers) != 0 {
+		t.Fatal("restart would restore revoked peer")
+	}
+	if err := x.SyncUser(t.Context(), wireguardUser("alice", wireguardKey(2), "")); err != nil {
+		t.Fatal(err)
+	}
+	assertOrdered(t, s.takeOrdered(), "wg:remove", "wg:add")
+}
+
+func TestUnconfirmedRemovalIsUserSpecific(t *testing.T) {
+	x, s := newRecordingXray(t)
+	s.rejectNextRemove()
+	err := x.SyncUser(t.Context(), recordingUser("alice"))
+	var removal backend.UserRemovalError
+	if !errors.As(err, &removal) {
+		t.Fatalf("expected user removal error, got %v", err)
+	}
 }

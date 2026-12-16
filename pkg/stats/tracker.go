@@ -29,9 +29,13 @@ type Sample struct {
 	EndpointIP string
 }
 
+type owner struct{ key, email string }
+type delta struct{ rx, tx int64 }
+
 // Tracker manages stats
 type Tracker struct {
-	stats map[string]*Entry
+	stats   map[string]*Entry
+	retired map[owner]delta // one outstanding balance per former owner and key
 
 	mu sync.RWMutex
 }
@@ -118,8 +122,7 @@ func (st *Tracker) GetStats(_ context.Context, keys []string, reset bool) *commo
 		tx := entry.CurrentTx - entry.BaseTx
 
 		// Skip zero-delta entries
-		stats := buildDeltaStats(entry.Email, key, rx, tx)
-		response.Stats = append(response.Stats, stats...)
+		response.Stats = appendDeltaStats(response.Stats, entry.Email, key, rx, tx)
 
 		if reset {
 			entry.BaseRx = entry.CurrentRx
@@ -147,13 +150,18 @@ func (st *Tracker) GetUsersStats(_ context.Context, reset bool) *common.StatResp
 		Stats: make([]*common.Stat, 0, len(st.stats)*2),
 	}
 
+	for id, pending := range st.retired {
+		response.Stats = appendDeltaStats(response.Stats, id.email, id.key, pending.rx, pending.tx)
+	}
+	if reset {
+		st.retired = nil
+	}
 	for key, entry := range st.stats {
 		rx := entry.CurrentRx - entry.BaseRx
 		tx := entry.CurrentTx - entry.BaseTx
 
 		// Skip zero-delta entries
-		stats := buildDeltaStats(entry.Email, key, rx, tx)
-		response.Stats = append(response.Stats, stats...)
+		response.Stats = appendDeltaStats(response.Stats, entry.Email, key, rx, tx)
 
 		if reset {
 			entry.BaseRx = entry.CurrentRx
@@ -263,6 +271,43 @@ func (st *Tracker) MarkCounterReset(keys []string) {
 	}
 }
 
+// SetOwner isolates pending traffic when a key is transferred or reused.
+// A transfer without a kernel reset keeps the current counters as the baseline.
+func (st *Tracker) SetOwner(key, email string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	e := st.stats[key]
+	if e == nil {
+		// Cleanup can drop the active entry while a former owner still
+		// has traffic waiting. Keep ordinary new peers lazily allocated.
+		if _, ok := st.retired[owner{key, email}]; !ok {
+			return
+		}
+		e = &Entry{}
+		st.stats[key] = e
+	} else if e.Email == email {
+		return
+	}
+	rx, tx := e.CurrentRx-e.BaseRx, e.CurrentTx-e.BaseTx
+	if rx > 0 || tx > 0 {
+		if st.retired == nil {
+			st.retired = make(map[owner]delta)
+		}
+		id := owner{key, e.Email}
+		pending := st.retired[id]
+		st.retired[id] = delta{pending.rx + rx, pending.tx + tx}
+	}
+	// A returning owner's balance becomes part of the ordinary named delta.
+	id := owner{key, email}
+	pending := st.retired[id]
+	delete(st.retired, id)
+	if len(st.retired) == 0 {
+		st.retired = nil
+	}
+	*e = Entry{Email: email, CurrentRx: e.CurrentRx, CurrentTx: e.CurrentTx,
+		BaseRx: e.CurrentRx - pending.rx, BaseTx: e.CurrentTx - pending.tx}
+}
+
 // RemoveStats marks a peer as deleted but keeps counters until a reset reports them.
 func (st *Tracker) RemoveStats(publicKey string) {
 	st.mu.Lock()
@@ -287,6 +332,7 @@ func (st *Tracker) ClearAllStats() {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.stats = make(map[string]*Entry)
+	st.retired = nil
 }
 
 // CleanupDeletedEntries removes deleted peers once their remaining delta is fully accounted.

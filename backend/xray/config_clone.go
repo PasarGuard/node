@@ -3,12 +3,21 @@ package xray
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/pasarguard/node/backend/xray/api"
+	"github.com/pasarguard/node/common"
 )
 
 func cloneAccount(account api.Account) api.Account {
-	switch a := account.(type) {
+	switch a := committedAccount(account).(type) {
+	case *api.WireguardAccount:
+		peer := *a
+		peer.AllowedIPs = slices.Clone(a.AllowedIPs)
+		if _, uncertain := account.(uncertainPeer); uncertain {
+			return uncertainPeer{&peer}
+		}
+		return &peer
 	case *api.VmessAccount:
 		copy := *a
 		return &copy
@@ -48,6 +57,21 @@ func cloneClients(clients map[string]api.Account) map[string]api.Account {
 }
 
 func (c *Config) Clone() (*Config, error) {
+	return c.clone(false)
+}
+
+// A full sync replaces every managed client map. Keep excluded inbounds
+// intact and leave the live configuration untouched for rollback.
+func (c *Config) cloneForSync(users []*common.User) (*Config, error) {
+	candidate, err := c.clone(true)
+	if err != nil {
+		return nil, err
+	}
+	candidate.syncUsers(users)
+	return candidate, nil
+}
+
+func (c *Config) clone(replaceUsers bool) (*Config, error) {
 	if c == nil {
 		return nil, fmt.Errorf("xray config is nil")
 	}
@@ -62,27 +86,17 @@ func (c *Config) Clone() (*Config, error) {
 		return nil, fmt.Errorf("unmarshal xray config clone: %w", err)
 	}
 
-	originalByTag := make(map[string]*Inbound, len(c.InboundConfigs))
-	for _, inbound := range c.InboundConfigs {
-		if inbound != nil {
-			originalByTag[inbound.Tag] = inbound
-		}
-	}
-
-	for _, inbound := range cloned.InboundConfigs {
+	// JSON preserves slice order, including untagged inbounds.
+	for idx, inbound := range cloned.InboundConfigs {
 		if inbound == nil {
 			continue
 		}
-
-		original := originalByTag[inbound.Tag]
-		if original == nil {
-			inbound.clients = make(map[string]api.Account)
-			continue
-		}
-
+		original := c.InboundConfigs[idx]
 		original.mu.RLock()
 		inbound.exclude = original.exclude
-		inbound.clients = cloneClients(original.clients)
+		if !replaceUsers || original.exclude {
+			inbound.clients = cloneClients(original.clients)
+		}
 		original.mu.RUnlock()
 	}
 

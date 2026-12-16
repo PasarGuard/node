@@ -60,6 +60,8 @@ type WireGuard struct {
 	version        string
 	mu             sync.RWMutex
 	state          lifecycleState
+	ownershipMu    sync.RWMutex // pairs a user lookup with its tracker read during peer transfers
+	interfaceMu    sync.Mutex   // orders interface reads and baseline updates
 	interfaceStats *stats.InterfaceCountersTracker
 	shutdownOnce   sync.Once
 	syncMu         sync.Mutex
@@ -280,7 +282,7 @@ func (wg *WireGuard) restartLocked() error {
 	wg.mu.Unlock()
 
 	// ReplacePeers destroys every counter: count the traffic since the last stats tick first.
-	wg.samplePeersLocked(context.Background(), true)
+	wg.samplePeersLocked(context.Background(), true, nil)
 
 	log.Println("dynamically reconfiguring wireguard interface")
 	wg.emitInfoLogf("dynamically reconfiguring wireguard interface")

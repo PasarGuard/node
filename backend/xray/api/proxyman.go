@@ -46,6 +46,20 @@ func (x *XrayHandler) AddInboundUser(ctx context.Context, tag string, user Accou
 	return x.AlertInbound(ctx, tag, operation)
 }
 
+// InboundUserAbsent only reports absence after a successful filtered lookup.
+func (x *XrayHandler) InboundUserAbsent(ctx context.Context, tag, email string) bool {
+	if email == "" || ctx.Err() != nil {
+		return false
+	}
+	result, err := (*x.HandlerServiceClient).GetInboundUsers(ctx, &command.GetInboundUserRequest{Tag: tag, Email: email})
+	if err != nil {
+		return false
+	}
+	// Xray's nil entry for a missing email decodes as an empty user.
+	users := result.GetUsers()
+	return len(users) == 0 || (len(users) == 1 && users[0].GetEmail() == "" && users[0].GetAccount() == nil)
+}
+
 func (x *XrayHandler) RemoveInboundUser(ctx context.Context, tag, email string) error {
 	operation, err := ToTypedMessage(&command.RemoveUserOperation{
 		Email: email,

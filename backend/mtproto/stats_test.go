@@ -523,3 +523,28 @@ func TestAPIUsersDecodeTotals(t *testing.T) {
 		t.Errorf("u1 = %+v, want %+v", got["u1"], want)
 	}
 }
+
+func TestCanceledCachedResetKeepsTraffic(t *testing.T) {
+	server := newFakeStatsServer(t)
+	m, clock := newStatsTestBackend(t, server, "u1")
+	clock.step = 0
+	server.set(func(f *fakeStatsServer) { f.metrics["u1"] = traffic(20, 30) })
+	getStats(t, m, common.StatType_UsersStat, false)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _ = m.GetStats(ctx, &common.StatRequest{Type: common.StatType_UsersStat, Reset_: true})
+	assertTraffic(t, getStats(t, m, common.StatType_UsersStat, true), map[string]counters{"u1": {20, 30}})
+}
+
+func TestRefreshInvalidatedOnRestart(t *testing.T) {
+	server := newFakeStatsServer(t)
+	m, clock := newStatsTestBackend(t, server, "u1")
+	clock.step = 0
+	server.set(func(f *fakeStatsServer) { f.metrics["u1"] = traffic(20, 30) })
+	getStats(t, m, common.StatType_UsersStat, true)
+	m.process.mu.Lock()
+	m.process.generation++
+	m.process.mu.Unlock()
+	server.set(func(f *fakeStatsServer) { f.metrics["u1"] = traffic(4, 5) })
+	assertTraffic(t, getStats(t, m, common.StatType_UsersStat, true), map[string]counters{"u1": {4, 5}})
+}

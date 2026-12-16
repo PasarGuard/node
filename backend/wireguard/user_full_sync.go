@@ -7,7 +7,7 @@ import (
 	"github.com/pasarguard/node/common"
 )
 
-func (wg *WireGuard) syncUsersFull(users []*common.User) error {
+func (wg *WireGuard) syncUsersFull(ctx context.Context, users []*common.User) error {
 	normalizedUsers := normalizeUsers(users)
 	existingByKey := wg.buildExistingPeersByKeySnapshot()
 
@@ -37,7 +37,8 @@ func (wg *WireGuard) syncUsersFull(users []*common.User) error {
 	wg.mu.RUnlock()
 
 	// ReplacePeers destroys every counter: count the traffic since the last stats tick first.
-	wg.samplePeersLocked(context.Background(), true)
+	// The complete snapshot is authoritative even if the caller disconnects.
+	wg.samplePeersLocked(context.WithoutCancel(ctx), true, nil)
 
 	if err := manager.ApplyPeersReplaceAll(peerConfigs); err != nil {
 		return fmt.Errorf("failed to apply full peer snapshot: %w", err)
@@ -52,6 +53,11 @@ func (wg *WireGuard) syncUsersFull(users []*common.User) error {
 		}
 	}
 
+	wg.ownershipMu.Lock()
+	defer wg.ownershipMu.Unlock()
+	for _, peer := range diff.UpsertPeers {
+		wg.statsTracker.SetOwner(peer.PublicKey.String(), peer.Email)
+	}
 	removedKeys := wg.peerStore.ReplaceAll(validTargetPeers)
 	for _, key := range removedKeys {
 		wg.statsTracker.RemoveStats(key)

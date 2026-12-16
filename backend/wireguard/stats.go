@@ -27,6 +27,8 @@ func (wg *WireGuard) getInterfaceCounters() (int64, int64, error) {
 }
 
 func (wg *WireGuard) handleUserStats(ctx context.Context, request *common.StatRequest) (*common.StatResponse, error) {
+	wg.ownershipMu.RLock()
+	defer wg.ownershipMu.RUnlock()
 	var keys []string
 	if peer := wg.peerStore.GetByEmail(request.GetName()); peer != nil {
 		keys = []string{peer.PublicKey.String()}
@@ -47,6 +49,8 @@ func (wg *WireGuard) handleInterfaceOutboundStats(name string, reset bool) (*com
 		name = wg.config.InterfaceName
 	}
 
+	wg.interfaceMu.Lock()
+	defer wg.interfaceMu.Unlock()
 	currentRx, currentTx, err := wg.getInterfaceCounters()
 	if err != nil {
 		return nil, err
@@ -96,6 +100,8 @@ func (wg *WireGuard) GetUserOnlineStats(ctx context.Context, email string) (*com
 	}
 
 	// Get user's public key directly from PeerStore
+	wg.ownershipMu.RLock()
+	defer wg.ownershipMu.RUnlock()
 	var keys []string
 	if peer := wg.peerStore.GetByEmail(email); peer != nil {
 		keys = []string{peer.PublicKey.String()}
@@ -135,6 +141,8 @@ func (wg *WireGuard) GetUserOnlineIpListStats(ctx context.Context, email string)
 	}
 
 	// Get user's public key directly from PeerStore
+	wg.ownershipMu.RLock()
+	defer wg.ownershipMu.RUnlock()
 	var keys []string
 	if peer := wg.peerStore.GetByEmail(email); peer != nil {
 		keys = []string{peer.PublicKey.String()}
