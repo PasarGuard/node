@@ -66,6 +66,7 @@ func (s *Service) setRouter() {
 			routingGroup.Put("/balancer/override", s.OverrideBalancerTarget)
 			routingGroup.Post("/test", s.TestRoute)
 		})
+		private.Post("/outbounds/test", s.TestOutbounds)
 	})
 
 	s.Router = router
