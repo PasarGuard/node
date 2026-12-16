@@ -223,6 +223,7 @@ var backendMethods = map[string]bool{
 	"/service.NodeService/AddRoutingRule":           true,
 	"/service.NodeService/RemoveRoutingRule":        true,
 	"/service.NodeService/OverrideBalancerTarget":   true,
+	"/service.NodeService/TestOutbounds":            true,
 }
 
 func ConditionalMiddleware(s *Service) grpc.UnaryServerInterceptor {

@@ -35,6 +35,12 @@ type RoutingBackend interface {
 	OverrideBalancerTarget(ctx context.Context, balancerTag, target string) error
 }
 
+// OutboundTester is implemented by backends that can test outbounds on demand,
+// also ones that are not part of the running config. Only *xray.Xray implements it.
+type OutboundTester interface {
+	TestOutbounds(ctx context.Context, request *common.OutboundTestRequest) (*common.OutboundTestResponse, error)
+}
+
 // LiveConfigApplier is implemented by backends that can take some config
 // changes without restarting the core. Only *xray.Xray implements it.
 type LiveConfigApplier interface {

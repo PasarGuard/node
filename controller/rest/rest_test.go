@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -252,6 +253,22 @@ func TestREST_GetBackendStats(t *testing.T) {
 		t.Fatalf("Failed to get backend stats: %v", err)
 	}
 	fmt.Println(backendStats.String())
+}
+
+func TestREST_TestOutbounds(t *testing.T) {
+	request := &common.OutboundTestRequest{
+		Outbounds: `[{"tag":"node","protocol":"vless","settings":{"address":"127.0.0.1","port":` + strconv.Itoa(servicePort) + `}}]`,
+		Tags:      []string{"node"},
+		Mode:      "tcp",
+		Url:       "https://example.com",
+	}
+	var response common.OutboundTestResponse
+	if err := sharedTestCtx.createAuthenticatedRequest("POST", "/outbounds/test", request, &response); err != nil {
+		t.Fatalf("Test outbounds request failed: %v", err)
+	}
+	if result := response.GetResults()[0]; !result.GetSuccess() || result.GetMode() != "tcp" {
+		t.Fatalf("Unexpected result: %v", result)
+	}
 }
 
 func TestREST_SyncUser(t *testing.T) {
