@@ -10,7 +10,7 @@ import (
 )
 
 func cloneAccount(account api.Account) api.Account {
-	switch a := account.(type) {
+	switch a := committedAccount(account).(type) {
 	case *api.WireguardAccount:
 		peer := *a
 		peer.AllowedIPs = slices.Clone(a.AllowedIPs)

@@ -500,3 +500,28 @@ func TestFailedKeyRotationDoesNotRestoreRevokedKey(t *testing.T) {
 	}
 	assertOrdered(t, s.takeOrdered(), "wg:add")
 }
+
+func TestUncertainPeerKeepsCommittedConfig(t *testing.T) {
+	x, s := newWireguardXray(t)
+	user := wireguardUser("alice", wireguardKey(1), "")
+	x.config.syncUsers([]*common.User{user})
+	inbound := x.config.InboundConfigs[0]
+	peer := inbound.clients["alice"].(*api.WireguardAccount)
+	inbound.markUncertain(peer)
+	snapshot := snapshotInboundForSerialization(inbound)
+	peers := snapshot.Settings["peers"].([]*api.WireguardAccount)
+	if len(peers) != 1 || peers[0] != peer {
+		t.Fatal("snapshot lost committed peer")
+	}
+	clone, err := x.config.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !clone.InboundConfigs[0].hasAccount(peer) || inbound.hasAccount(peer) {
+		t.Fatal("uncertainty should only affect the live inbound")
+	}
+	if err := x.SyncUser(t.Context(), wireguardUser("alice", wireguardKey(2), "")); err != nil {
+		t.Fatal(err)
+	}
+	assertOrdered(t, s.takeOrdered(), "wg:remove", "wg:add")
+}

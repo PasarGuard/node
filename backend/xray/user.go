@@ -248,13 +248,12 @@ func addOutcomeUncertain(err error) bool {
 // holds syncMu, so the immutable previous account remains valid across RPCs.
 func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, next api.Account) error {
 	inbound.mu.RLock()
-	previous := inbound.clients[email]
+	previous, _ := committedAccount(inbound.clients[email]).(*api.WireguardAccount)
 	inbound.mu.RUnlock()
 
 	remove := true
 	if peer, ok := next.(*api.WireguardAccount); ok {
-		old, exists := previous.(*api.WireguardAccount)
-		remove = exists && wireguardPeerReplaced(old, peer)
+		remove = previous != nil && wireguardPeerReplaced(previous, peer)
 	}
 	if remove {
 		// A previous removal may have succeeded even if its reply was lost.
@@ -274,7 +273,7 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 		if remove {
 			inbound.removeUser(email)
 		} else if previous != nil && addOutcomeUncertain(err) {
-			inbound.markUncertain(email)
+			inbound.markUncertain(previous)
 		}
 		return err
 	}
