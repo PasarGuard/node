@@ -73,10 +73,9 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	// key rotation by removing the old key without its replacement.
 	var syncErr error
 	if ctx.Err() != nil {
-		for _, user := range normalizedUsers {
-			if shouldIncludeUserInInterface(user, wg.config.InterfaceName) {
-				delete(touchedEmails, user.GetEmail())
-			}
+		// Use the same validated, in-range assignments as the live diff.
+		for _, peer := range desiredPeers {
+			delete(touchedEmails, peer.Email)
 		}
 		for key, peer := range existingSubset {
 			if _, revoked := touchedEmails[peer.Email]; !revoked {

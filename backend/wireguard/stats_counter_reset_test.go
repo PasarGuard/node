@@ -280,20 +280,6 @@ func TestPartialRemovalSamplesPendingTraffic(t *testing.T) {
 	}
 }
 
-func TestCancelledFullSyncKeepsPeers(t *testing.T) {
-	k := newCounterKernel()
-	wg := newCounterTestWG(t, k)
-	key := mustGeneratePublicKey(t)
-	if err := wg.SyncUser(t.Context(), counterTestUser("alice", key, "10.74.0.2/32")); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	wg.manager.client = &fakeWGClient{deviceFn: func(name string) (*wgtypes.Device, error) { cancel(); return k.Device(name) }, configureDeviceFn: k.ConfigureDevice}
-	if err := wg.SyncUsers(ctx, nil); err != context.Canceled || wg.peerStore.GetByEmail("alice") == nil {
-		t.Fatalf("canceled sync applied: %v", err)
-	}
-}
-
 func TestPeerTransferSeparatesPendingTraffic(t *testing.T) {
 	k := newCounterKernel()
 	wg := newCounterTestWG(t, k)
@@ -334,32 +320,42 @@ func TestLastUpdateRevokesPeer(t *testing.T) {
 	}
 }
 
-func TestTargetedRevocationSurvivesCancellation(t *testing.T) {
-	for _, when := range []string{"queued", "sampling"} {
-		t.Run(when, func(t *testing.T) {
-			k := newCounterKernel()
-			wg := newCounterTestWG(t, k)
-			key := mustGeneratePublicKey(t)
-			if err := wg.SyncUser(t.Context(), counterTestUser("alice", key, "10.74.0.2/32")); err != nil {
-				t.Fatal(err)
-			}
-			k.move(t, key, 7)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			if when == "queued" {
-				cancel()
-			} else {
-				wg.manager.client = &fakeWGClient{deviceFn: func(name string) (*wgtypes.Device, error) { cancel(); return k.Device(name) }, configureDeviceFn: k.ConfigureDevice}
-			}
-			if err := wg.SyncUser(ctx, counterTestUser("alice", key, "")); err != nil {
-				t.Fatal(err)
-			}
-			device, _ := k.Device("")
-			if len(device.Peers) != 0 || wg.peerStore.GetByEmail("alice") != nil {
-				t.Fatal("revocation not applied")
-			}
-			if got := wg.statsTracker.GetUsersStats(t.Context(), true).Stats; len(got) != 2 || got[0].Value != 7 {
-				t.Fatalf("lost final counters: %v", got)
+func TestRevocationSurvivesCancellation(t *testing.T) {
+	for _, mode := range []string{"targeted", "full"} {
+		t.Run(mode, func(t *testing.T) {
+			for _, when := range []string{"queued", "sampling"} {
+				t.Run(when, func(t *testing.T) {
+					k := newCounterKernel()
+					wg := newCounterTestWG(t, k)
+					key := mustGeneratePublicKey(t)
+					if err := wg.SyncUser(t.Context(), counterTestUser("alice", key, "10.74.0.2/32")); err != nil {
+						t.Fatal(err)
+					}
+					k.move(t, key, 7)
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					if when == "queued" {
+						cancel()
+					} else {
+						wg.manager.client = &fakeWGClient{deviceFn: func(name string) (*wgtypes.Device, error) { cancel(); return k.Device(name) }, configureDeviceFn: k.ConfigureDevice}
+					}
+					var err error
+					if mode == "full" {
+						err = wg.SyncUsers(ctx, nil)
+					} else {
+						err = wg.SyncUser(ctx, counterTestUser("alice", key, ""))
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					device, _ := k.Device("")
+					if len(device.Peers) != 0 || wg.peerStore.GetByEmail("alice") != nil {
+						t.Fatal("revocation not applied")
+					}
+					if got := wg.statsTracker.GetUsersStats(t.Context(), true).Stats; len(got) != 2 || got[0].Value != 7 {
+						t.Fatalf("lost final counters: %v", got)
+					}
+				})
 			}
 		})
 	}
@@ -382,5 +378,23 @@ func TestCancelledPartialSyncOnlyRevokes(t *testing.T) {
 	device, _ := k.Device("")
 	if len(device.Peers) != 1 || device.Peers[0].PublicKey.String() != bob.Proxies.Wireguard.PublicKey || wg.peerStore.GetByEmail("alice") != nil || wg.peerStore.GetByEmail("carol") != nil {
 		t.Fatal("canceled batch should only remove alice")
+	}
+}
+
+func TestCancelledPartialSyncRevokesOutOfRangePeer(t *testing.T) {
+	k := newCounterKernel()
+	wg := newCounterTestWG(t, k)
+	key := mustGeneratePublicKey(t)
+	if err := wg.UpdateUsers(t.Context(), []*common.User{counterTestUser("alice", key, "10.74.0.2/32"), counterTestUser("bob", mustGeneratePublicKey(t), "10.74.0.3/32")}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := wg.UpdateUsers(ctx, []*common.User{counterTestUser("alice", key, "10.75.0.2/32"), {Email: "bob"}}); err != nil {
+		t.Fatal(err)
+	}
+	device, _ := k.Device("")
+	if len(device.Peers) != 0 || len(wg.peerStore.GetAll()) != 0 {
+		t.Fatal("out-of-range peer still authorized")
 	}
 }
