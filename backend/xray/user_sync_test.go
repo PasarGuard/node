@@ -117,7 +117,7 @@ func recordingUser(email string, inbounds ...string) *common.User {
 			Vmess:       &common.Vmess{Id: "6f1c6c5e-3f59-4a0e-9d8a-2b4f1c9d7e10"},
 			Vless:       &common.Vless{Id: "0b6f2a4e-6a54-4a51-9a3a-6f1e2b1f7c11", Flow: "xtls-rprx-vision"},
 			Trojan:      &common.Trojan{Password: "example-trojan-key"},
-			Shadowsocks: &common.Shadowsocks{Password: "example-shadowsocks-key", Method: "aes-128-gcm"},
+			Shadowsocks: &common.Shadowsocks{Password: "example-shadowsocks-key"},
 			Hysteria:    &common.Hysteria{Auth: "hysteria secret"},
 		},
 	}

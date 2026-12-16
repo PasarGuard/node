@@ -126,7 +126,8 @@ message Trojan {
 
 message Shadowsocks {
     string password = 1;
-    string method = 2;
+    reserved 2;
+    reserved "method";
 }
 
 message Wireguard {

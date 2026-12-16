@@ -413,3 +413,47 @@ func TestToBytesWritesOnlyRealShadowsocks2022Users(t *testing.T) {
 		}
 	}
 }
+
+func TestClassicShadowsocksUsesEachInboundMethod(t *testing.T) {
+	cfg, err := NewConfig(`{"inbounds":[
+		{"tag":"aes128","protocol":"shadowsocks","settings":{"method":"aes-128-gcm","clients":[]}},
+		{"tag":"aes256","protocol":"shadowsocks","settings":{"method":"aes-256-gcm","clients":[]}},
+		{"tag":"default","protocol":"shadowsocks","settings":{"clients":[]}},
+		{"tag":"ss2022","protocol":"shadowsocks","settings":{"method":"2022-blake3-aes-128-gcm","password":"MDEyMzQ1Njc4OWFiY2RlZg==","clients":[]}}
+	]}`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := recordingUser("1.alice", "aes128", "aes256", "default", "ss2022")
+	methods := map[string]string{
+		"aes128":  "aes-128-gcm",
+		"aes256":  "aes-256-gcm",
+		"default": "chacha20-ietf-poly1305",
+	}
+	check := func() {
+		t.Helper()
+		snapshot := serializeConfig(t, cfg)
+		for tag, want := range methods {
+			clients := snapshot.settings(t, tag)["clients"].([]any)
+			client := clients[0].(map[string]any)
+			if client["method"] != want || client["password"] != user.Proxies.Shadowsocks.Password {
+				t.Errorf("classic client on %s does not match the inbound cipher and user password", tag)
+			}
+		}
+		clients := snapshot.settings(t, "ss2022")["clients"].([]any)
+		client := clients[0].(map[string]any)
+		if _, present := client["method"]; present {
+			t.Error("Shadowsocks 2022 client gained a method")
+		}
+		want := common.EnsureBase64Password(user.Proxies.Shadowsocks.Password, "2022-blake3-aes-128-gcm")
+		if client["password"] != want {
+			t.Error("Shadowsocks 2022 client key changed")
+		}
+	}
+
+	cfg.syncUsers([]*common.User{user})
+	check()
+	user.Proxies.Shadowsocks.Password = "updated-shadowsocks-password"
+	cfg.updateUsers([]*common.User{user})
+	check()
+}

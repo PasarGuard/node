@@ -121,12 +121,15 @@ var (
 	}
 	CipherType_value = map[string]int32{
 		"aes-128-gcm":             5,
+		"aead_aes_128_gcm":        5,
 		"aes-256-gcm":             6,
+		"aead_aes_256_gcm":        6,
 		"chacha20-poly1305":       7,
 		"chacha20-ietf-poly1305":  7,
+		"aead_chacha20_poly1305":  7,
 		"xchacha20-poly1305":      8,
 		"xchacha20-ietf-poly1305": 8,
-		"none":                    9,
+		"aead_xchacha20_poly1305": 8,
 	}
 )
 
@@ -163,21 +166,7 @@ func (sa *ShadowsocksTcpAccount) Message() (*serial.TypedMessage, error) {
 }
 
 func NewShadowsocksTcpAccount(user *common.User) *ShadowsocksTcpAccount {
-	method := user.GetProxies().GetShadowsocks().GetMethod()
-	if _, ok := CipherType_value[method]; !ok {
-		method = CipherType_name[9]
-	}
-
-	return &ShadowsocksTcpAccount{
-		ShadowsocksAccount: ShadowsocksAccount{
-			BaseAccount: BaseAccount{
-				Email: user.GetEmail(),
-				Level: 0,
-			},
-			Password: user.GetProxies().GetShadowsocks().GetPassword(),
-		},
-		Method: method,
-	}
+	return &ShadowsocksTcpAccount{ShadowsocksAccount: *NewShadowsocksAccount(user)}
 }
 
 type HysteriaAccount struct {
