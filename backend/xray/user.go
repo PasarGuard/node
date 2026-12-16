@@ -10,6 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/pasarguard/node/backend/xray/api"
 	"github.com/pasarguard/node/common"
 )
@@ -232,6 +235,15 @@ func wireguardPeerReplaced(current, next *api.WireguardAccount) bool {
 	return current.PublicKey != next.PublicKey || (current.PreSharedKey != "" && next.PreSharedKey == "")
 }
 
+// Xray returns ordinary application rejections as codes.Unknown.
+func addOutcomeUncertain(err error) bool {
+	switch status.Code(err) {
+	case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
+		return true
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 // applyUser commits a live change only after Xray accepts it. The caller
 // holds syncMu, so the immutable previous account remains valid across RPCs.
 func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, next api.Account) error {
@@ -245,8 +257,9 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 		remove = exists && wireguardPeerReplaced(old, peer)
 	}
 	if remove {
-		// For a new account Xray may report that the user doesn't exist.
-		if err := x.handler.RemoveInboundUser(ctx, inbound.Tag, email); err != nil && (previous != nil || inbound.Protocol == Wireguard || ctx.Err() != nil) {
+		// A previous removal may have succeeded even if its reply was lost.
+		if err := x.handler.RemoveInboundUser(ctx, inbound.Tag, email); err != nil &&
+			(inbound.Protocol == Wireguard || !x.handler.InboundUserAbsent(ctx, inbound.Tag, email)) {
 			return fmt.Errorf("remove user %s from inbound %s: %w", email, inbound.Tag, err)
 		}
 	}
@@ -258,8 +271,10 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 		// A successful removal is committed even if the replacement
 		// fails. Never reauthorize a revoked key. In-place WireGuard
 		// updates have no removal, so keep the previous peer on failure.
-		if remove && previous != nil {
+		if remove {
 			inbound.removeUser(email)
+		} else if previous != nil && addOutcomeUncertain(err) {
+			inbound.markUncertain(email)
 		}
 		return err
 	}

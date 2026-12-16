@@ -60,6 +60,7 @@ type Inbound struct {
 	Allocation     map[string]any `json:"allocate,omitempty"`
 	mu             sync.RWMutex
 	exclude        bool
+	uncertain      map[string]bool        // In-place peer updates without a confirmed outcome.
 	clients        map[string]api.Account // Runtime-only map: email -> account (never serialized)
 }
 
@@ -117,6 +118,7 @@ func (c *Config) syncUsers(users []*common.User) {
 		for _, t := range targets {
 			t.inbound.mu.Lock()
 			t.inbound.clients = t.clients
+			t.inbound.uncertain = nil
 			t.inbound.mu.Unlock()
 		}
 	}
@@ -223,6 +225,7 @@ func (i *Inbound) updateUser(account api.Account) {
 	}
 
 	email := account.GetEmail()
+	delete(i.uncertain, email)
 	switch a := account.(type) {
 	case *api.VmessAccount:
 		i.clients[email] = a
@@ -330,12 +333,26 @@ func (i *Inbound) updateUsers(accounts []api.Account, removeEmails []string) {
 	}
 }
 
+func (i *Inbound) markUncertain(email string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.uncertain == nil {
+		i.uncertain = make(map[string]bool)
+	}
+	i.uncertain[email] = true
+}
+
 func (i *Inbound) hasAccount(account api.Account) bool {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 
-	current, ok := i.clients[account.GetEmail()]
-	return ok && reflect.DeepEqual(current, account)
+	return i.hasAccountLocked(account)
+}
+
+func (i *Inbound) hasAccountLocked(account api.Account) bool {
+	email := account.GetEmail()
+	current, ok := i.clients[email]
+	return ok && !i.uncertain[email] && reflect.DeepEqual(current, account)
 }
 
 func (i *Inbound) changedAccounts(accounts []api.Account) []api.Account {
@@ -344,8 +361,7 @@ func (i *Inbound) changedAccounts(accounts []api.Account) []api.Account {
 
 	changed := make([]api.Account, 0, len(accounts))
 	for _, account := range accounts {
-		current, ok := i.clients[account.GetEmail()]
-		if !ok || !reflect.DeepEqual(current, account) {
+		if !i.hasAccountLocked(account) {
 			changed = append(changed, account)
 		}
 	}
@@ -356,9 +372,8 @@ func (i *Inbound) removeUser(email string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
-	if i.clients != nil {
-		delete(i.clients, email)
-	}
+	delete(i.uncertain, email)
+	delete(i.clients, email)
 }
 
 type Stats struct{}

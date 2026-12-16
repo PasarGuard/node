@@ -11,7 +11,10 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/proxyman/command"
+	"github.com/xtls/xray-core/common/protocol"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/pasarguard/node/backend/xray/api"
 	"github.com/pasarguard/node/common"
@@ -34,6 +37,8 @@ type recordingInboundService struct {
 	operations  []string
 	failAdds    int
 	failRemoves int
+	addErr      error
+	lookup      *command.GetInboundUserResponse
 }
 
 func (s *recordingInboundService) AlterInbound(_ context.Context, request *command.AlterInboundRequest) (*command.AlterInboundResponse, error) {
@@ -51,6 +56,9 @@ func (s *recordingInboundService) AlterInbound(_ context.Context, request *comma
 
 	if operation == "add" && s.failAdds > 0 {
 		s.failAdds--
+		if s.addErr != nil {
+			return nil, s.addErr
+		}
 		return nil, errors.New("add rejected")
 	}
 	if operation == "remove" && s.failRemoves > 0 {
@@ -423,5 +431,80 @@ func TestInvalidUUIDKeepsLiveAccount(t *testing.T) {
 	assertOperations(t, s.take(), nil)
 	if _, ok := cachedClient(x, "vless", "alice"); !ok {
 		t.Fatal("lost valid VLESS account")
+	}
+}
+
+func (s *recordingInboundService) GetInboundUsers(_ context.Context, req *command.GetInboundUserRequest) (*command.GetInboundUserResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.operations = append(s.operations, req.Tag+":lookup:"+req.Email)
+	if s.lookup == nil {
+		return nil, errors.New("lookup failed")
+	}
+	return s.lookup, nil
+}
+
+func TestReconcileFailedRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		lookup *command.GetInboundUserResponse
+	}{
+		{"present", &command.GetInboundUserResponse{Users: []*protocol.User{{Email: "alice"}}}},
+		{"unconfirmed", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, s := newRecordingXray(t)
+			x.config.InboundConfigs = x.config.InboundConfigs[:1]
+			user := recordingUser("alice", "vless")
+			x.config.syncUsers([]*common.User{user})
+			user.Proxies.Vless.Flow = ""
+			s.lookup = tc.lookup
+			s.rejectNextRemove()
+			if err := x.SyncUser(t.Context(), user); err == nil || !strings.Contains(err.Error(), "remove rejected") {
+				t.Fatalf("expected removal error, got %v", err)
+			}
+			assertOrdered(t, s.takeOrdered(), "vless:remove", "vless:lookup:alice")
+			// Xray encodes a missing user as a nil entry in the filtered response.
+			s.mu.Lock()
+			s.lookup = &command.GetInboundUserResponse{Users: []*protocol.User{nil}}
+			s.mu.Unlock()
+			s.rejectNextRemove()
+			if err := x.UpdateUsers(t.Context(), []*common.User{user}); err != nil {
+				t.Fatal(err)
+			}
+			assertOrdered(t, s.takeOrdered(), "vless:remove", "vless:lookup:alice", "vless:add")
+		})
+	}
+}
+
+func TestWireguardAddOutcome(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unknown, codes.DeadlineExceeded, codes.Unavailable, codes.Canceled} {
+		t.Run(code.String(), func(t *testing.T) {
+			x, s := newWireguardXray(t)
+			original := wireguardUser("alice", wireguardKey(1), "")
+			x.config.syncUsers([]*common.User{original})
+			s.addErr = status.Error(code, "add failed")
+			s.rejectNextAdd()
+			if err := x.SyncUser(t.Context(), wireguardUser("alice", wireguardKey(1), "", "10.0.0.3/32")); err == nil {
+				t.Fatal("expected add failure")
+			}
+			assertOrdered(t, s.takeOrdered(), "wg:add")
+			old, _ := cachedClient(x, "wg", "alice")
+			if old == nil || x.config.InboundConfigs[0].hasAccount(old) != (code == codes.Unknown) {
+				t.Fatal("incorrect cached peer state")
+			}
+			if err := x.UpdateUsers(t.Context(), []*common.User{original}); err != nil {
+				t.Fatal(err)
+			}
+			if code == codes.Unknown {
+				assertOrdered(t, s.takeOrdered())
+			} else {
+				assertOrdered(t, s.takeOrdered(), "wg:add")
+			}
+			if err := x.SyncUser(t.Context(), original); err != nil {
+				t.Fatal(err)
+			}
+			assertOrdered(t, s.takeOrdered())
+		})
 	}
 }
