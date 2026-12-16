@@ -29,10 +29,13 @@ type Sample struct {
 	EndpointIP string
 }
 
+type owner struct{ key, email string }
+type delta struct{ rx, tx int64 }
+
 // Tracker manages stats
 type Tracker struct {
 	stats   map[string]*Entry
-	retired []Sample // pending traffic of former owners until the next all-user reset
+	retired map[owner]delta // one outstanding balance per former owner and key
 
 	mu sync.RWMutex
 }
@@ -147,8 +150,8 @@ func (st *Tracker) GetUsersStats(_ context.Context, reset bool) *common.StatResp
 		Stats: make([]*common.Stat, 0, len(st.stats)*2),
 	}
 
-	for _, s := range st.retired {
-		response.Stats = appendDeltaStats(response.Stats, s.Email, s.PublicKey, s.Rx, s.Tx)
+	for id, pending := range st.retired {
+		response.Stats = appendDeltaStats(response.Stats, id.email, id.key, pending.rx, pending.tx)
 	}
 	if reset {
 		st.retired = nil
@@ -279,9 +282,20 @@ func (st *Tracker) SetOwner(key, email string) {
 	}
 	rx, tx := e.CurrentRx-e.BaseRx, e.CurrentTx-e.BaseTx
 	if rx > 0 || tx > 0 {
-		st.retired = append(st.retired, Sample{PublicKey: key, Email: e.Email, Rx: rx, Tx: tx})
+		if st.retired == nil {
+			st.retired = make(map[owner]delta)
+		}
+		st.retired[owner{key, e.Email}] = delta{rx, tx}
 	}
-	*e = Entry{Email: email, CurrentRx: e.CurrentRx, CurrentTx: e.CurrentTx, BaseRx: e.CurrentRx, BaseTx: e.CurrentTx}
+	// A returning owner's balance becomes part of the ordinary named delta.
+	id := owner{key, email}
+	pending := st.retired[id]
+	delete(st.retired, id)
+	if len(st.retired) == 0 {
+		st.retired = nil
+	}
+	*e = Entry{Email: email, CurrentRx: e.CurrentRx, CurrentTx: e.CurrentTx,
+		BaseRx: e.CurrentRx - pending.rx, BaseTx: e.CurrentTx - pending.tx}
 }
 
 // RemoveStats marks a peer as deleted but keeps counters until a reset reports them.

@@ -22,9 +22,6 @@ func (wg *WireGuard) buildExistingPeersSubsetForTouched(touchedEmails map[string
 }
 
 func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*common.User) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	normalizedUsers := normalizeUsers(users)
 	// Every user in the request is touched, including ones normalizeUsers drops (empty
 	// peer_ips or no WireGuard credentials): the panel sends those when a user loses
@@ -69,10 +66,31 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 				only[peer.PublicKey] = struct{}{}
 			}
 		}
-		wg.samplePeersLocked(ctx, true, only)
+		wg.samplePeersLocked(context.WithoutCancel(ctx), true, only)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	// Finish explicit revocations even when the request expired in the
+	// queue or during sampling. Never apply canceled grants or split a
+	// key rotation by removing the old key without its replacement.
+	var syncErr error
+	if ctx.Err() != nil {
+		for _, user := range normalizedUsers {
+			if shouldIncludeUserInInterface(user, wg.config.InterfaceName) {
+				delete(touchedEmails, user.GetEmail())
+			}
+		}
+		for key, peer := range existingSubset {
+			if _, revoked := touchedEmails[peer.Email]; !revoked {
+				delete(existingSubset, key)
+			}
+		}
+		if len(existingSubset) == 0 {
+			return ctx.Err()
+		}
+		if len(diff.UpsertPeers) != 0 {
+			syncErr = ctx.Err()
+		}
+		diff.RemoveKeys, diff.PeerConfigs = buildRemoveConfigsForPeers(existingSubset)
+		diff.UpsertPeers = nil
 	}
 	if len(diff.PeerConfigs) > 0 {
 		wg.mu.RLock()
@@ -98,5 +116,5 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 		wg.statsTracker.RemoveStats(key)
 	}
 
-	return nil
+	return syncErr
 }

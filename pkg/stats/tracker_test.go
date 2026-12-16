@@ -447,3 +447,32 @@ func TestStatsTracker_UpdateStatsBatchEmptyNoop(t *testing.T) {
 		t.Fatalf("expected 0 stats after empty batch updates, got %d", len(resp.Stats))
 	}
 }
+
+func TestTransfersRestoreNamedTrafficAndCoalesceHistory(t *testing.T) {
+	tracker := New()
+	ctx := t.Context()
+	keys := []string{"key"}
+	for i := int64(0); i < 100; i++ {
+		updateSample(tracker, "key", "alice", i*3+1, 0, "")
+		tracker.SetOwner("key", "bob")
+		updateSample(tracker, "key", "bob", i*3+3, 0, "")
+		tracker.SetOwner("key", "alice")
+	}
+	if got := tracker.GetUsersStats(ctx, false).Stats; len(got) != 2 {
+		t.Errorf("got %d stats for two owners", len(got))
+	}
+	for _, reset := range []bool{false, true} {
+		got := tracker.GetStats(ctx, keys, reset).Stats
+		if len(got) != 1 || got[0].Name != "alice" || got[0].Value != 100 {
+			t.Fatalf("alice pending = %v", got)
+		}
+	}
+	got := tracker.GetUsersStats(ctx, true).Stats
+	if len(got) != 1 || got[0].Name != "bob" || got[0].Value != 200 {
+		t.Fatalf("remaining traffic = %v", got)
+	}
+	tracker.SetOwner("key", "bob")
+	if len(tracker.GetStats(ctx, keys, false).Stats) != 0 {
+		t.Fatal("reset traffic returned twice")
+	}
+}
