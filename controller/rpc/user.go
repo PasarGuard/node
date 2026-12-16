@@ -21,13 +21,17 @@ func (s *Service) SyncUser(stream grpc.ClientStreamingServer[common.User, common
 		return err
 	}
 
-	// Keep only the first input failure while draining later updates.
-	var validationErr error
+	return syncUserStream(stream, back.SyncUser)
+}
+
+func syncUserStream(stream grpc.ClientStreamingServer[common.User, common.Empty], syncUser func(context.Context, *common.User) error) error {
+	// Keep only the first user-specific failure while draining later updates.
+	var firstErr error
 	for {
 		user, err := stream.Recv()
 		if err == io.EOF {
-			if validationErr != nil {
-				return validationErr
+			if firstErr != nil {
+				return firstErr
 			}
 			return stream.SendAndClose(&common.Empty{})
 		}
@@ -41,13 +45,15 @@ func (s *Service) SyncUser(stream grpc.ClientStreamingServer[common.User, common
 
 		log.Printf("Got user: %v", user.GetEmail())
 
-		if err = back.SyncUser(stream.Context(), user); err != nil {
+		if err = syncUser(stream.Context(), user); err != nil {
 			log.Printf("Error syncing user: %v", err)
-			if _, ok := err.(backend.UserValidationError); !ok {
+			switch err.(type) {
+			case backend.UserValidationError, backend.UserRemovalError:
+			default:
 				return status.Errorf(syncErrorCode(err), "failed to update user: %v", err)
 			}
-			if validationErr == nil {
-				validationErr = status.Errorf(syncErrorCode(err), "failed to update user: %v", err)
+			if firstErr == nil {
+				firstErr = status.Errorf(syncErrorCode(err), "failed to update user: %v", err)
 			}
 		}
 	}

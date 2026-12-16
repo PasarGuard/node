@@ -249,18 +249,18 @@ func addOutcomeUncertain(err error) bool {
 // holds syncMu, so the immutable previous account remains valid across RPCs.
 func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, next api.Account) error {
 	inbound.mu.RLock()
-	cached := inbound.clients[email]
+	cached, known := inbound.clients[email]
 	previous, _ := committedAccount(cached).(*api.WireguardAccount)
 	inbound.mu.RUnlock()
 
 	remove := true
 	if peer, ok := next.(*api.WireguardAccount); ok {
-		remove = previous != nil && wireguardPeerReplaced(previous, peer)
+		remove = known && (previous == nil || wireguardPeerReplaced(previous, peer))
 	}
 	if remove {
 		// Cleanup before a first grant is best effort. For replacements and
 		// revocations, a lost removal reply requires confirmation of absence.
-		required := next == nil || cached != nil
+		required := next == nil || known
 		if err := x.handler.RemoveInboundUser(ctx, inbound.Tag, email); err != nil && required &&
 			(inbound.Protocol == Wireguard || !x.handler.InboundUserAbsent(ctx, inbound.Tag, email)) {
 			return fmt.Errorf("remove user %s from inbound %s: %w", email, inbound.Tag, err)
@@ -285,6 +285,38 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 	return nil
 }
 
+// revoke shares a bounded cleanup window across the request under syncMu.
+// Limit individual calls so a stalled removal cannot consume the entire window.
+func (x *Xray) revoke(ctx context.Context, inbound *Inbound, email string, deadline *time.Time) error {
+	if ctx.Err() == nil {
+		err := x.applyUser(ctx, inbound, email, nil)
+		if err == nil || ctx.Err() == nil {
+			return err
+		}
+	}
+	if deadline.IsZero() {
+		*deadline = time.Now().Add(5 * time.Second)
+	}
+	if remaining := time.Until(*deadline); remaining > 0 {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(remaining, time.Second))
+		defer cancel()
+		if err := x.applyUser(cleanup, inbound, email, nil); err == nil {
+			return nil
+		}
+	}
+	// Even when the live removal cannot finish, a restart must revoke access.
+	// WireGuard adds are keyed by public key. Remember to remove by email
+	// before a future grant so a still-live old key cannot survive rotation.
+	inbound.mu.Lock()
+	if inbound.Protocol == Wireguard && inbound.clients[email] != nil {
+		inbound.clients[email] = nil
+	} else if inbound.Protocol != Wireguard {
+		delete(inbound.clients, email)
+	}
+	inbound.mu.Unlock()
+	return ctx.Err()
+}
+
 func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 	x.syncMu.Lock()
 	defer x.syncMu.Unlock()
@@ -300,7 +332,8 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 	inbounds := x.config.InboundConfigs
 
 	var errMessage strings.Builder
-	var applyFailed bool
+	var grantFailed, removalFailed bool
+	var deadline time.Time
 
 	userInbounds := user.GetInbounds()
 
@@ -309,9 +342,6 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 			continue
 		}
 
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if cause := invalid[inbound.Protocol]; cause != nil && slices.Contains(userInbounds, inbound.Tag) {
 			err := fmt.Errorf("%s user %s on inbound %s: %w", inbound.Protocol, user.GetEmail(), inbound.Tag, cause)
 			log.Println(err)
@@ -320,18 +350,32 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 		}
 
 		account, isActive := isActiveInbound(inbound, userInbounds, proxySetting)
-		if isActive && inbound.hasAccount(account) {
+		if !isActive {
+			if err := x.revoke(ctx, inbound, user.GetEmail(), &deadline); err != nil {
+				removalFailed = true
+				if ctx.Err() == nil {
+					errMessage.WriteString("\n" + err.Error())
+				}
+			}
 			continue
 		}
-
+		if ctx.Err() != nil || inbound.hasAccount(account) {
+			continue
+		}
 		if err := x.applyUser(ctx, inbound, user.GetEmail(), account); err != nil {
-			applyFailed = true
+			grantFailed = true
 			errMessage.WriteString("\n" + err.Error())
 		}
 	}
 
-	if applyFailed {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if grantFailed {
 		return errors.New("failed to add user:" + errMessage.String())
+	}
+	if removalFailed {
+		return backend.UserRemovalError("failed to remove user:" + errMessage.String())
 	}
 	if errMessage.Len() != 0 {
 		return backend.UserValidationError("failed to add user:" + errMessage.String())
@@ -417,24 +461,11 @@ func (x *Xray) UpdateUsers(ctx context.Context, users []*common.User) error {
 	inboundByTag, updates := x.config.buildInboundUpdates(users)
 	var errMessage strings.Builder
 
-	// Finish revocations before grants. If the caller leaves mid-batch, give
-	// outstanding removals one shared grace period under syncMu so they
-	// cannot race a later grant. Never extend the deadline for additions.
-	removeCtx := ctx
-	var cancel context.CancelFunc
+	var deadline time.Time
 	for tag, update := range updates {
 		inbound := inboundByTag[tag]
 		for email := range update.removeEmailSet {
-			err := x.applyUser(removeCtx, inbound, email, nil)
-			if err != nil && cancel == nil && ctx.Err() != nil {
-				removeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-				err = x.applyUser(removeCtx, inbound, email, nil)
-			}
-			if removeCtx.Err() != nil && cancel != nil {
-				return ctx.Err()
-			}
-			if err != nil {
+			if err := x.revoke(ctx, inbound, email, &deadline); err != nil && ctx.Err() == nil {
 				errMessage.WriteString("\n" + err.Error())
 			}
 		}

@@ -35,3 +35,8 @@ func IsRetryLater(err error) bool {
 type UserValidationError string
 
 func (e UserValidationError) Error() string { return string(e) }
+
+// UserRemovalError reports unconfirmed revocations without aborting unrelated stream updates.
+type UserRemovalError string
+
+func (e UserRemovalError) Error() string { return string(e) }

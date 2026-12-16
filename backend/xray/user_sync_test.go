@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/backend/xray/api"
 	"github.com/pasarguard/node/common"
 )
@@ -38,11 +39,12 @@ type recordingInboundService struct {
 	failAdds       int
 	failRemoves    int
 	cancelOnRemove context.CancelFunc
+	stallRetry     bool
 	addErr         error
 	lookup         *command.GetInboundUserResponse
 }
 
-func (s *recordingInboundService) AlterInbound(_ context.Context, request *command.AlterInboundRequest) (*command.AlterInboundResponse, error) {
+func (s *recordingInboundService) AlterInbound(ctx context.Context, request *command.AlterInboundRequest) (*command.AlterInboundResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -65,6 +67,10 @@ func (s *recordingInboundService) AlterInbound(_ context.Context, request *comma
 	if operation == "remove" && s.cancelOnRemove != nil {
 		s.cancelOnRemove()
 		s.cancelOnRemove = nil
+	} else if operation == "remove" && s.stallRetry {
+		s.stallRetry = false
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	if operation == "remove" && s.failRemoves > 0 {
 		s.failRemoves--
@@ -553,5 +559,66 @@ func TestUpdateUsersFinishesRevocationsAfterCancellation(t *testing.T) {
 	}
 	if len(x.config.InboundConfigs[0].clients) != 0 {
 		t.Fatal("canceled batch left a revoked user in restart state")
+	}
+}
+
+func TestSyncUserContinuesRevocationsAfterCancellation(t *testing.T) {
+	x, s := newRecordingXray(t)
+	x.config.syncUsers([]*common.User{recordingUser("alice", recordingTags...)})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.cancelOnRemove = cancel
+	if err := x.SyncUser(ctx, recordingUser("alice")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	for _, inbound := range x.config.InboundConfigs {
+		if len(inbound.clients) != 0 {
+			t.Fatalf("%s still contains alice", inbound.Tag)
+		}
+	}
+}
+
+func TestStalledRemovalDoesNotBlockLaterRevocations(t *testing.T) {
+	x, s := newRecordingXray(t)
+	x.config.InboundConfigs = x.config.InboundConfigs[:1]
+	x.config.syncUsers([]*common.User{recordingUser("alice", "vless"), recordingUser("bob", "vless"), recordingUser("carol", "vless")})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.cancelOnRemove = cancel
+	s.stallRetry = true
+	if err := x.UpdateUsers(ctx, []*common.User{recordingUser("alice"), recordingUser("bob"), recordingUser("carol")}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	if len(x.config.InboundConfigs[0].clients) != 0 || len(s.take()) < 3 {
+		t.Fatal("outstanding revocations skipped")
+	}
+}
+
+func TestExpiredCleanupExcludesPeerFromRestart(t *testing.T) {
+	x, s := newWireguardXray(t)
+	x.config.syncUsers([]*common.User{wireguardUser("alice", wireguardKey(1), "")})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired := time.Now().Add(-time.Second)
+	inbound := x.config.InboundConfigs[0]
+	if !errors.Is(x.revoke(ctx, inbound, "alice", &expired), context.Canceled) {
+		t.Fatal("expected cancellation")
+	}
+	if peers := snapshotInboundForSerialization(inbound).Settings["peers"].([]*api.WireguardAccount); len(peers) != 0 {
+		t.Fatal("restart would restore revoked peer")
+	}
+	if err := x.SyncUser(t.Context(), wireguardUser("alice", wireguardKey(2), "")); err != nil {
+		t.Fatal(err)
+	}
+	assertOrdered(t, s.takeOrdered(), "wg:remove", "wg:add")
+}
+
+func TestUnconfirmedRemovalIsUserSpecific(t *testing.T) {
+	x, s := newRecordingXray(t)
+	s.rejectNextRemove()
+	err := x.SyncUser(t.Context(), recordingUser("alice"))
+	var removal backend.UserRemovalError
+	if !errors.As(err, &removal) {
+		t.Fatalf("expected user removal error, got %v", err)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
 	"github.com/pasarguard/node/config"
 	"github.com/pasarguard/node/controller"
@@ -458,5 +459,20 @@ func TestSyncUserContinuesAfterInvalidUUID(t *testing.T) {
 	err := sharedTestCtx.service.(*Service).SyncUser(stream)
 	if status.Code(err) != codes.Internal || !stream.done {
 		t.Fatalf("expected validation failure after reading all users, got %v, finished=%v", err, stream.done)
+	}
+}
+
+func TestSyncUserContinuesAfterRemovalError(t *testing.T) {
+	stream := &userStream{users: []*common.User{{Email: "alice"}, {Email: "bob"}}}
+	var revoked string
+	err := syncUserStream(stream, func(_ context.Context, user *common.User) error {
+		if user.Email == "alice" {
+			return backend.UserRemovalError("unconfirmed removal")
+		}
+		revoked = user.Email
+		return nil
+	})
+	if status.Code(err) != codes.Internal || !stream.done || revoked != "bob" {
+		t.Fatalf("revoked %q, finished=%v, error=%v", revoked, stream.done, err)
 	}
 }
