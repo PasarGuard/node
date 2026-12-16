@@ -513,13 +513,21 @@ func TestUncertainPeerKeepsCommittedConfig(t *testing.T) {
 	if len(peers) != 1 || peers[0] != peer {
 		t.Fatal("snapshot lost committed peer")
 	}
-	clone, err := x.config.Clone()
+	original := x.config
+	clone, err := original.Clone()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !clone.InboundConfigs[0].hasAccount(peer) || inbound.hasAccount(peer) {
-		t.Fatal("uncertainty should only affect the live inbound")
+	// ApplyConfigLive publishes a clone without reapplying inbound users.
+	x.setConfig(clone)
+	if err := x.SyncUser(t.Context(), user); err != nil {
+		t.Fatal(err)
 	}
+	assertOrdered(t, s.takeOrdered(), "wg:add")
+	if !clone.InboundConfigs[0].hasAccount(peer) || inbound.hasAccount(peer) {
+		t.Fatal("retry should confirm only the cloned peer")
+	}
+	x.setConfig(original)
 	if err := x.SyncUser(t.Context(), wireguardUser("alice", wireguardKey(2), "")); err != nil {
 		t.Fatal(err)
 	}
