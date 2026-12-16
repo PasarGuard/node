@@ -476,3 +476,29 @@ func TestTransfersRestoreNamedTrafficAndCoalesceHistory(t *testing.T) {
 		t.Fatal("reset traffic returned twice")
 	}
 }
+
+func TestSetOwnerAfterDeletedEntryCleanup(t *testing.T) {
+	for _, restore := range []bool{true, false} {
+		st := New()
+		updateSample(st, "key", "alice", 10, 0, "")
+		st.SetOwner("key", "bob")
+		st.RemoveStats("key")
+		st.CleanupDeletedEntries()
+		if restore {
+			st.SetOwner("key", "alice")
+			got := st.GetStats(t.Context(), []string{"key"}, false).Stats
+			if len(got) != 1 || got[0].Name != "alice" || got[0].Value != 10 {
+				t.Errorf("restored stats: %v", got)
+			}
+		}
+		updateSample(st, "key", "alice", 5, 0, "")
+		st.SetOwner("key", "carol")
+		got := st.GetUsersStats(t.Context(), true).Stats
+		if len(got) != 1 || got[0].Name != "alice" || got[0].Value != 15 {
+			t.Fatalf("expected 15 bytes for alice, got %v", got)
+		}
+		if len(st.GetUsersStats(t.Context(), false).Stats) != 0 {
+			t.Fatal("traffic counted twice")
+		}
+	}
+}

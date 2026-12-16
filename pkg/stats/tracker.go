@@ -277,7 +277,15 @@ func (st *Tracker) SetOwner(key, email string) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	e := st.stats[key]
-	if e == nil || e.Email == email {
+	if e == nil {
+		// Cleanup can drop the active entry while a former owner still
+		// has traffic waiting. Keep ordinary new peers lazily allocated.
+		if _, ok := st.retired[owner{key, email}]; !ok {
+			return
+		}
+		e = &Entry{}
+		st.stats[key] = e
+	} else if e.Email == email {
 		return
 	}
 	rx, tx := e.CurrentRx-e.BaseRx, e.CurrentTx-e.BaseTx
@@ -285,7 +293,9 @@ func (st *Tracker) SetOwner(key, email string) {
 		if st.retired == nil {
 			st.retired = make(map[owner]delta)
 		}
-		st.retired[owner{key, e.Email}] = delta{rx, tx}
+		id := owner{key, e.Email}
+		pending := st.retired[id]
+		st.retired[id] = delta{pending.rx + rx, pending.tx + tx}
 	}
 	// A returning owner's balance becomes part of the ordinary named delta.
 	id := owner{key, email}
