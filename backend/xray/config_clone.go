@@ -3,6 +3,7 @@ package xray
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/pasarguard/node/backend/xray/api"
 	"github.com/pasarguard/node/common"
@@ -10,6 +11,10 @@ import (
 
 func cloneAccount(account api.Account) api.Account {
 	switch a := account.(type) {
+	case *api.WireguardAccount:
+		peer := *a
+		peer.AllowedIPs = slices.Clone(a.AllowedIPs)
+		return &peer
 	case *api.VmessAccount:
 		copy := *a
 		return &copy
@@ -78,24 +83,12 @@ func (c *Config) clone(replaceUsers bool) (*Config, error) {
 		return nil, fmt.Errorf("unmarshal xray config clone: %w", err)
 	}
 
-	originalByTag := make(map[string]*Inbound, len(c.InboundConfigs))
-	for _, inbound := range c.InboundConfigs {
-		if inbound != nil {
-			originalByTag[inbound.Tag] = inbound
-		}
-	}
-
-	for _, inbound := range cloned.InboundConfigs {
+	// JSON preserves slice order, including untagged inbounds.
+	for idx, inbound := range cloned.InboundConfigs {
 		if inbound == nil {
 			continue
 		}
-
-		original := originalByTag[inbound.Tag]
-		if original == nil {
-			inbound.clients = make(map[string]api.Account)
-			continue
-		}
-
+		original := c.InboundConfigs[idx]
 		original.mu.RLock()
 		inbound.exclude = original.exclude
 		if !replaceUsers || original.exclude {

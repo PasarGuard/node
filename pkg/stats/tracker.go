@@ -31,7 +31,8 @@ type Sample struct {
 
 // Tracker manages stats
 type Tracker struct {
-	stats map[string]*Entry
+	stats   map[string]*Entry
+	retired []Sample // pending traffic of former owners until the next all-user reset
 
 	mu sync.RWMutex
 }
@@ -146,6 +147,12 @@ func (st *Tracker) GetUsersStats(_ context.Context, reset bool) *common.StatResp
 		Stats: make([]*common.Stat, 0, len(st.stats)*2),
 	}
 
+	for _, s := range st.retired {
+		response.Stats = appendDeltaStats(response.Stats, s.Email, s.PublicKey, s.Rx, s.Tx)
+	}
+	if reset {
+		st.retired = nil
+	}
 	for key, entry := range st.stats {
 		rx := entry.CurrentRx - entry.BaseRx
 		tx := entry.CurrentTx - entry.BaseTx
@@ -261,6 +268,22 @@ func (st *Tracker) MarkCounterReset(keys []string) {
 	}
 }
 
+// SetOwner isolates pending traffic when a key is transferred or reused.
+// A transfer without a kernel reset keeps the current counters as the baseline.
+func (st *Tracker) SetOwner(key, email string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	e := st.stats[key]
+	if e == nil || e.Email == email {
+		return
+	}
+	rx, tx := e.CurrentRx-e.BaseRx, e.CurrentTx-e.BaseTx
+	if rx > 0 || tx > 0 {
+		st.retired = append(st.retired, Sample{PublicKey: key, Email: e.Email, Rx: rx, Tx: tx})
+	}
+	*e = Entry{Email: email, CurrentRx: e.CurrentRx, CurrentTx: e.CurrentTx, BaseRx: e.CurrentRx, BaseTx: e.CurrentTx}
+}
+
 // RemoveStats marks a peer as deleted but keeps counters until a reset reports them.
 func (st *Tracker) RemoveStats(publicKey string) {
 	st.mu.Lock()
@@ -285,6 +308,7 @@ func (st *Tracker) ClearAllStats() {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.stats = make(map[string]*Entry)
+	st.retired = nil
 }
 
 // CleanupDeletedEntries removes deleted peers once their remaining delta is fully accounted.

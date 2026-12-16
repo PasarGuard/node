@@ -123,6 +123,7 @@ func (c *Config) syncUsers(users []*common.User) {
 }
 
 type inboundUpdate struct {
+	errors         []error
 	assignedAt     int // 1-based user index, zero means unassigned
 	accounts       []api.Account
 	removeEmailSet map[string]struct{}
@@ -179,7 +180,11 @@ func (c *Config) buildInboundUpdates(users []*common.User) (map[string]*Inbound,
 			inbound, update := target.inbound, target.update
 			var account api.Account
 			var isActive bool
-			if update.assignedAt == index+1 && prepareAccount(user, inbound.Protocol, &settings) == nil {
+			if update.assignedAt == index+1 {
+				if err := prepareAccount(user, inbound.Protocol, &settings); err != nil {
+					update.errors = append(update.errors, fmt.Errorf("user %s on inbound %s: %w", userEmail, inbound.Tag, err))
+					continue
+				}
 				account, isActive = inboundAccount(inbound, settings)
 			}
 			if isActive {
@@ -193,16 +198,20 @@ func (c *Config) buildInboundUpdates(users []*common.User) (map[string]*Inbound,
 	return inboundByTag, updates
 }
 
-func (c *Config) updateUsers(users []*common.User) {
+func (c *Config) updateUsers(users []*common.User) error {
 	inboundByTag, updates := c.buildInboundUpdates(users)
 	for tag, inbound := range inboundByTag {
 		update := updates[tag]
+		if len(update.errors) > 0 {
+			return update.errors[0]
+		}
 		removeEmails := make([]string, 0, len(update.removeEmailSet))
 		for email := range update.removeEmailSet {
 			removeEmails = append(removeEmails, email)
 		}
 		inbound.updateUsers(update.accounts, removeEmails)
 	}
+	return nil
 }
 
 func (i *Inbound) updateUser(account api.Account) {
@@ -899,12 +908,9 @@ func (c *Config) sanitizeObservatorySelectors() {
 }
 
 func (c *Config) ApplyAPI(apiPort, metricPort int) (err error) {
-	// Remove the existing inbound with the API_INBOUND tag
-	for i, inbound := range c.InboundConfigs {
-		if inbound.Tag == "API_INBOUND" {
-			c.InboundConfigs = append(c.InboundConfigs[:i], c.InboundConfigs[i+1:]...)
-		}
-	}
+	c.InboundConfigs = slices.DeleteFunc(c.InboundConfigs, func(inbound *Inbound) bool {
+		return inbound.Tag == "API_INBOUND"
+	})
 
 	apiTag := "API"
 
@@ -1041,7 +1047,10 @@ func NewConfig(config string, exclude []string) (*Config, error) {
 		return nil, err
 	}
 
-	for _, i := range xrayConfig.InboundConfigs {
+	for index, i := range xrayConfig.InboundConfigs {
+		if i == nil {
+			return nil, fmt.Errorf("xray inbound %d is null", index)
+		}
 		if i.clients == nil {
 			i.clients = make(map[string]api.Account)
 		}

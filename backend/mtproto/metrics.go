@@ -200,11 +200,11 @@ func labelsEnd(s string) int {
 // parseMetricValue reads a sample value as an integer. telemt writes
 // counters and gauges as integers; a float form is accepted too.
 func parseMetricValue(text string) (int64, error) {
-	if value, err := strconv.ParseInt(text, 10, 64); err == nil {
+	if value, err := strconv.ParseInt(text, 10, 64); err == nil && value >= 0 {
 		return value, nil
 	}
 	value, err := strconv.ParseFloat(text, 64)
-	if err != nil || math.IsNaN(value) || math.Abs(value) >= math.MaxInt64 {
+	if err != nil || math.IsNaN(value) || value < 0 || value >= math.MaxInt64 {
 		return 0, fmt.Errorf("invalid prometheus metric value %q", text)
 	}
 	return int64(value), nil

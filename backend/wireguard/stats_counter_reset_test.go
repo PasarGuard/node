@@ -262,3 +262,74 @@ func TestUpdateConnectedPeersWaitsForRunningSync(t *testing.T) {
 		t.Fatal("stats sampling did not finish after the sync released syncMu")
 	}
 }
+
+func TestPartialRemovalSamplesPendingTraffic(t *testing.T) {
+	k := newCounterKernel()
+	wg := newCounterTestWG(t, k)
+	key := mustGeneratePublicKey(t)
+	if err := wg.SyncUser(t.Context(), counterTestUser("alice", key, "10.74.0.2/32")); err != nil {
+		t.Fatal(err)
+	}
+	k.move(t, key, 42)
+	k.ageHandshake(t, key, time.Hour)
+	if err := wg.SyncUser(t.Context(), counterTestUser("alice", key, "")); err != nil {
+		t.Fatal(err)
+	}
+	if got := wg.statsTracker.GetUsersStats(t.Context(), true); statValueByType(t, got, "uplink") != 42 {
+		t.Fatalf("lost peer traffic: %v", got)
+	}
+}
+
+func TestCancelledFullSyncKeepsPeers(t *testing.T) {
+	k := newCounterKernel()
+	wg := newCounterTestWG(t, k)
+	key := mustGeneratePublicKey(t)
+	if err := wg.SyncUser(t.Context(), counterTestUser("alice", key, "10.74.0.2/32")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	wg.manager.client = &fakeWGClient{deviceFn: func(name string) (*wgtypes.Device, error) { cancel(); return k.Device(name) }, configureDeviceFn: k.ConfigureDevice}
+	if err := wg.SyncUsers(ctx, nil); err != context.Canceled || wg.peerStore.GetByEmail("alice") == nil {
+		t.Fatalf("canceled sync applied: %v", err)
+	}
+}
+
+func TestPeerTransferSeparatesPendingTraffic(t *testing.T) {
+	k := newCounterKernel()
+	wg := newCounterTestWG(t, k)
+	key := mustGeneratePublicKey(t)
+	old := counterTestUser("alice", key, "10.74.0.2/32")
+	if err := wg.SyncUser(t.Context(), old); err != nil {
+		t.Fatal(err)
+	}
+	k.move(t, key, 42)
+	wg.updateConnectedPeers(t.Context())
+	if err := wg.UpdateUsers(t.Context(), []*common.User{counterTestUser("alice", key, ""), counterTestUser("bob", key, "10.74.0.2/32")}); err != nil {
+		t.Fatal(err)
+	}
+	k.move(t, key, 5)
+	wg.updateConnectedPeers(t.Context())
+	got := map[string]int64{}
+	for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {
+		if s.Type == "uplink" {
+			got[s.Name] += s.Value
+		}
+	}
+	if got["alice"] != 42 || got["bob"] != 5 {
+		t.Fatalf("traffic after transfer = %v", got)
+	}
+	if len(wg.statsTracker.GetUsersStats(t.Context(), true).Stats) != 0 {
+		t.Fatal("traffic counted twice")
+	}
+}
+
+func TestLastUpdateRevokesPeer(t *testing.T) {
+	wg := newCounterTestWG(t, newCounterKernel())
+	key := mustGeneratePublicKey(t)
+	if err := wg.UpdateUsers(t.Context(), []*common.User{counterTestUser("alice", key, "10.74.0.2/32"), counterTestUser("alice", key, "")}); err != nil {
+		t.Fatal(err)
+	}
+	if wg.peerStore.GetByEmail("alice") != nil {
+		t.Fatal("earlier grant overrode final revocation")
+	}
+}

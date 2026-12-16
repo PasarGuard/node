@@ -14,17 +14,18 @@ import (
 	"github.com/pasarguard/node/common"
 )
 
-// setupUserAccount builds the user's account for every protocol it has usable
-// credentials for. wireguardErr reports WireGuard settings that carry a key but
-// are invalid; the other accounts are still set up.
-func setupUserAccount(user *common.User) (settings api.ProxySettings, wireguardErr error) {
+// Keep validation errors per protocol so a malformed credential cannot
+// revoke a live account or prevent unrelated inbounds from syncing.
+func setupUserAccount(user *common.User) (settings api.ProxySettings, invalid map[string]error) {
 	for _, protocol := range []string{Vmess, Vless, Trojan, Shadowsocks, Hysteria, Masque, Wireguard} {
-		err := prepareAccount(user, protocol, &settings)
-		if protocol == Wireguard {
-			wireguardErr = err
+		if err := prepareAccount(user, protocol, &settings); err != nil {
+			if invalid == nil {
+				invalid = make(map[string]error)
+			}
+			invalid[protocol] = err
 		}
 	}
-	return settings, wireguardErr
+	return settings, invalid
 }
 
 // Accounts are immutable after construction. Share them across a user's
@@ -231,19 +232,39 @@ func wireguardPeerReplaced(current, next *api.WireguardAccount) bool {
 	return current.PublicKey != next.PublicKey || (current.PreSharedKey != "" && next.PreSharedKey == "")
 }
 
-func (i *Inbound) removeBeforeAdd(account api.Account) bool {
-	next, ok := account.(*api.WireguardAccount)
-	if !ok {
-		return true
+// applyUser commits a live change only after Xray accepts it. The caller
+// holds syncMu, so the immutable previous account remains valid across RPCs.
+func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, next api.Account) error {
+	inbound.mu.RLock()
+	previous := inbound.clients[email]
+	inbound.mu.RUnlock()
+
+	remove := true
+	if peer, ok := next.(*api.WireguardAccount); ok {
+		old, exists := previous.(*api.WireguardAccount)
+		remove = exists && wireguardPeerReplaced(old, peer)
 	}
-
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-
-	// AddUser в Xray обновляет пир по публичному ключу: старый ключ остаётся авторизованным,
-	// а пустой PSK не затирает прежний, поэтому в этих случаях пир нужно удалить явно
-	current, ok := i.clients[next.GetEmail()].(*api.WireguardAccount)
-	return ok && wireguardPeerReplaced(current, next)
+	if remove {
+		// For a new account Xray may report that the user doesn't exist.
+		if err := x.handler.RemoveInboundUser(ctx, inbound.Tag, email); err != nil && (previous != nil || inbound.Protocol == Wireguard || ctx.Err() != nil) {
+			return fmt.Errorf("remove user %s from inbound %s: %w", email, inbound.Tag, err)
+		}
+	}
+	if next == nil {
+		inbound.removeUser(email)
+		return nil
+	}
+	if err := x.handler.AddInboundUser(ctx, inbound.Tag, accountForAPI(inbound, next)); err != nil {
+		// A successful removal is committed even if the replacement
+		// fails. Never reauthorize a revoked key. In-place WireGuard
+		// updates have no removal, so keep the previous peer on failure.
+		if remove && previous != nil {
+			inbound.removeUser(email)
+		}
+		return err
+	}
+	inbound.updateUser(next)
+	return nil
 }
 
 func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
@@ -256,9 +277,8 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 		return err
 	}
 
-	proxySetting, wireguardErr := setupUserAccount(user)
+	proxySetting, invalid := setupUserAccount(user)
 
-	handler := x.handler
 	inbounds := x.config.InboundConfigs
 
 	var errMessage strings.Builder
@@ -270,10 +290,11 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 			continue
 		}
 
-		// Invalid WireGuard settings must not drop the live peer of an inbound
-		// the user stays on; its other inbounds are still applied.
-		if wireguardErr != nil && inbound.Protocol == Wireguard && slices.Contains(userInbounds, inbound.Tag) {
-			err := fmt.Errorf("wireguard user %s on inbound %s: %w", user.GetEmail(), inbound.Tag, wireguardErr)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if cause := invalid[inbound.Protocol]; cause != nil && slices.Contains(userInbounds, inbound.Tag) {
+			err := fmt.Errorf("%s user %s on inbound %s: %w", inbound.Protocol, user.GetEmail(), inbound.Tag, cause)
 			log.Println(err)
 			errMessage.WriteString("\n" + err.Error())
 			continue
@@ -284,23 +305,8 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 			continue
 		}
 
-		if isActive {
-			removeFirst := inbound.removeBeforeAdd(account)
-			if removeFirst {
-				if err := handler.RemoveInboundUser(ctx, inbound.Tag, user.GetEmail()); err != nil && inbound.Protocol == Wireguard {
-					return fmt.Errorf("failed to remove wireguard user %s from inbound %s: %w", user.GetEmail(), inbound.Tag, err)
-				}
-			}
-			inbound.updateUser(account)
-			err := handler.AddInboundUser(ctx, inbound.Tag, accountForAPI(inbound, account))
-			if err != nil {
-				inbound.removeUser(user.GetEmail())
-				log.Println(err)
-				errMessage.WriteString("\n" + err.Error())
-			}
-		} else {
-			_ = handler.RemoveInboundUser(ctx, inbound.Tag, user.GetEmail())
-			inbound.removeUser(user.GetEmail())
+		if err := x.applyUser(ctx, inbound, user.GetEmail(), account); err != nil {
+			errMessage.WriteString("\n" + err.Error())
 		}
 	}
 
@@ -385,43 +391,28 @@ func (x *Xray) UpdateUsers(ctx context.Context, users []*common.User) error {
 		return err
 	}
 
-	handler := x.handler
 	inboundByTag, updates := x.config.buildInboundUpdates(users)
 	var errMessage strings.Builder
 
 	for tag, update := range updates {
-		removeEmails := make([]string, 0, len(update.removeEmailSet))
-		for email := range update.removeEmailSet {
-			removeEmails = append(removeEmails, email)
-		}
-
 		inbound := inboundByTag[tag]
-		accounts := inbound.changedAccounts(update.accounts)
-		removeFirst := make([]bool, len(accounts))
-		for n, account := range accounts {
-			removeFirst[n] = inbound.removeBeforeAdd(account)
+		for _, err := range update.errors {
+			errMessage.WriteString("\n" + err.Error())
 		}
-		inbound.updateUsers(nil, removeEmails)
-
-		for _, email := range removeEmails {
-			handler.RemoveInboundUser(ctx, tag, email)
-		}
-
-		for n, account := range accounts {
-			if removeFirst[n] {
-				if err := handler.RemoveInboundUser(ctx, tag, account.GetEmail()); err != nil && inbound.Protocol == Wireguard {
-					removeErr := fmt.Errorf("failed to remove wireguard user %s from inbound %s: %w", account.GetEmail(), tag, err)
-					log.Println(removeErr)
-					errMessage.WriteString("\n" + removeErr.Error())
-					continue
-				}
+		for email := range update.removeEmailSet {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			if err := handler.AddInboundUser(ctx, tag, accountForAPI(inbound, account)); err != nil {
-				inbound.removeUser(account.GetEmail())
-				log.Println(err)
+			if err := x.applyUser(ctx, inbound, email, nil); err != nil {
 				errMessage.WriteString("\n" + err.Error())
-			} else {
-				inbound.updateUser(account)
+			}
+		}
+		for _, account := range inbound.changedAccounts(update.accounts) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := x.applyUser(ctx, inbound, account.GetEmail(), account); err != nil {
+				errMessage.WriteString("\n" + err.Error())
 			}
 		}
 	}
@@ -448,6 +439,8 @@ func (x *Xray) UpdateUsersAndRestart(ctx context.Context, users []*common.User) 
 		return err
 	}
 
-	candidate.updateUsers(users)
+	if err := candidate.updateUsers(users); err != nil {
+		return err
+	}
 	return x.applyConfigWithRestart(ctx, candidate)
 }

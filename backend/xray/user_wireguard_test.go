@@ -435,3 +435,68 @@ func TestSyncUserAppliesOtherInboundsWhenWireguardSettingsAreInvalid(t *testing.
 	}
 	assertOperations(t, service.take(), operations("vless:remove", "wg:remove"))
 }
+
+func TestWireguardCloneOwnsPeerIPs(t *testing.T) {
+	x, _ := newWireguardXray(t)
+	user := wireguardUser("alice", wireguardKey(1), "")
+	x.config.syncUsers([]*common.User{user})
+	clone, err := x.config.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clone.InboundConfigs[0].clients["alice"].(*api.WireguardAccount).AllowedIPs[0] = "changed"
+	if got := x.config.InboundConfigs[0].clients["alice"].(*api.WireguardAccount).AllowedIPs[0]; got != "10.0.0.2/32" {
+		t.Fatalf("clone changed original IP to %s", got)
+	}
+}
+
+func TestRejectedPeerChangesKeepCommittedAccount(t *testing.T) {
+	for _, tc := range []string{"remove", "add", "batch remove", "batch add", "batch invalid"} {
+		t.Run(tc, func(t *testing.T) {
+			x, s := newWireguardXray(t)
+			user := wireguardUser("alice", wireguardKey(1), "")
+			x.config.syncUsers([]*common.User{user})
+			old, _ := cachedClient(x, "wg", "alice")
+			switch {
+			case strings.HasSuffix(tc, "remove"):
+				user.Inbounds = nil
+				s.rejectNextRemove()
+			case strings.HasSuffix(tc, "add"):
+				user.Proxies.Wireguard.PeerIps = []string{"10.0.0.3/32"}
+				s.rejectNextAdd()
+			default:
+				user.Proxies.Wireguard.PublicKey = "bad"
+			}
+			var err error
+			if strings.HasPrefix(tc, "batch") {
+				err = x.UpdateUsers(t.Context(), []*common.User{user})
+			} else {
+				err = x.SyncUser(t.Context(), user)
+			}
+			if err == nil {
+				t.Error("expected rejection")
+			}
+			if got, _ := cachedClient(x, "wg", "alice"); got != old {
+				t.Error("lost committed peer")
+			}
+		})
+	}
+}
+
+func TestFailedKeyRotationDoesNotRestoreRevokedKey(t *testing.T) {
+	x, s := newWireguardXray(t)
+	user := wireguardUser("alice", wireguardKey(1), "")
+	x.config.syncUsers([]*common.User{user})
+	s.rejectNextAdd()
+	if err := x.SyncUser(t.Context(), wireguardUser("alice", wireguardKey(2), "")); err == nil {
+		t.Fatal("expected rejection")
+	}
+	assertOrdered(t, s.takeOrdered(), "wg:remove", "wg:add")
+	if _, ok := cachedClient(x, "wg", "alice"); ok {
+		t.Fatal("revoked key still cached")
+	}
+	if err := x.SyncUser(t.Context(), wireguardUser("alice", wireguardKey(2), "")); err != nil {
+		t.Fatal(err)
+	}
+	assertOrdered(t, s.takeOrdered(), "wg:add")
+}

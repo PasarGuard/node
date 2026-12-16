@@ -411,3 +411,17 @@ func TestFullSyncSharedAccountsRespectInboundOverrides(t *testing.T) {
 		t.Fatal("removal affected another inbound")
 	}
 }
+
+func TestInvalidUUIDKeepsLiveAccount(t *testing.T) {
+	x, s := newRecordingXray(t)
+	user := recordingUser("alice", recordingTags...)
+	x.config.syncUsers([]*common.User{user})
+	user.Proxies.Vless.Id = "bad"
+	if err := x.SyncUser(t.Context(), user); err == nil {
+		t.Fatal("expected invalid UUID error")
+	}
+	assertOperations(t, s.take(), nil)
+	if _, ok := cachedClient(x, "vless", "alice"); !ok {
+		t.Fatal("lost valid VLESS account")
+	}
+}

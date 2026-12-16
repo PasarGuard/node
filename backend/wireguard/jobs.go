@@ -2,10 +2,12 @@ package wireguard
 
 import (
 	"context"
+	"encoding/base64"
 	"log"
 	"time"
 
 	"github.com/pasarguard/node/pkg/stats"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 const statsDeviceErrorLogInterval = time.Minute
@@ -49,13 +51,16 @@ func (wg *WireGuard) updateConnectedPeers(ctx context.Context) {
 	wg.syncMu.Lock()
 	defer wg.syncMu.Unlock()
 
-	wg.samplePeersLocked(ctx, false)
+	wg.samplePeersLocked(ctx, false, nil)
 }
 
 // samplePeersLocked reads the peer counters into the tracker. The caller holds syncMu.
 // Before a ReplacePeers it reads every peer that has completed a handshake, not only the
 // recently active ones, because their counters are about to be destroyed.
-func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool) {
+func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, only map[wgtypes.Key]struct{}) {
+	if ctx.Err() != nil {
+		return
+	}
 	wg.mu.RLock()
 	mgr := wg.manager
 	cfg := wg.config
@@ -71,26 +76,46 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool) {
 		return
 	}
 
+	if device == nil || len(device.Peers) == 0 {
+		return
+	}
 	activeHandshakeCutoff := time.Now().Add(-onlineActivityThreshold)
 
 	// Size the batch by recent handshakes, even on mostly idle devices.
-	active := 0
-	for i := range device.Peers {
-		last := device.Peers[i].LastHandshakeTime
-		if !last.IsZero() && (beforeReset || !last.Before(activeHandshakeCutoff)) {
-			active++
+	active := len(only)
+	if only == nil {
+		for i := range device.Peers {
+			if i&255 == 0 && ctx.Err() != nil {
+				return
+			}
+			last := device.Peers[i].LastHandshakeTime
+			if !last.IsZero() && (beforeReset || !last.Before(activeHandshakeCutoff)) {
+				active++
+			}
 		}
+	}
+	if active == 0 || ctx.Err() != nil {
+		return
 	}
 	samples := make([]stats.Sample, 0, active)
 	for i := range device.Peers {
-		if ctx.Err() != nil {
+		if i&255 == 0 && ctx.Err() != nil {
 			return
 		}
 		peer := &device.Peers[i]
 		if peer.LastHandshakeTime.IsZero() || (!beforeReset && peer.LastHandshakeTime.Before(activeHandshakeCutoff)) {
 			continue
 		}
-		peerKey := peer.PublicKey.String()
+		if only != nil {
+			if _, ok := only[peer.PublicKey]; !ok {
+				continue
+			}
+		}
+		// Key.String allocates both an encoding buffer and its string.
+		// Keep the fixed-size base64 buffer on the stack.
+		var encoded [(wgtypes.KeyLen + 2) / 3 * 4]byte
+		base64.StdEncoding.Encode(encoded[:], peer.PublicKey[:])
+		peerKey := string(encoded[:])
 		email, ok := wg.peerStore.emailForKey(peerKey)
 		if !ok {
 			continue
@@ -109,7 +134,10 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool) {
 		})
 	}
 
-	wg.statsTracker.UpdateStatsBatch(samples)
+	// Publish the whole batch or none of it.
+	if ctx.Err() == nil {
+		wg.statsTracker.UpdateStatsBatch(samples)
+	}
 }
 
 func (wg *WireGuard) logStatsDeviceReadError(err error) {

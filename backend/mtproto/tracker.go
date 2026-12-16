@@ -2,6 +2,7 @@ package mtproto
 
 import (
 	"log"
+	"math"
 	"sync"
 	"time"
 
@@ -162,13 +163,15 @@ func logSourceChange(source counterSource) {
 // octets_from_client + octets_to_client), so the bytes counted since the
 // last sample are known as a total: they are credited as downlink.
 func (e *trafficEntry) carryAcrossSource(sample counters) {
-	increment := sample.Up + sample.Down - (e.Current.Up + e.Current.Down)
-	if increment < 0 {
+	current := uint64(e.Current.Up) + uint64(e.Current.Down)
+	next := uint64(sample.Up) + uint64(sample.Down)
+	if next < current {
 		// telemt dropped the stats entry in between and counts from zero
 		// again.
 		e.carryPending(counters{})
 		return
 	}
+	increment := int64(min(next-current, math.MaxInt64))
 	e.carryPending(counters{Up: sample.Up, Down: sample.Down - increment})
 }
 
@@ -177,20 +180,36 @@ func (e *trafficEntry) carryAcrossSource(sample counters) {
 func (e *trafficEntry) carryPending(start counters) {
 	for family := range familyCount {
 		pending := e.delta(family)
-		e.Base[family] = counters{Up: start.Up - pending.Up, Down: start.Down - pending.Down}
+		// A source switch can start downlink below zero. Bound its
+		// combined credit before subtracting pending bytes.
+		down := max(start.Down, pending.Down-math.MaxInt64)
+		e.Base[family] = counters{Up: start.Up - pending.Up, Down: down - pending.Down}
 	}
+}
+
+// Counters and pending amounts are nonnegative. Saturate at the response
+// field limit instead of wrapping to a negative (silently omitted) value.
+func addBytes(a, b int64) int64 {
+	return int64(min(uint64(a)+uint64(b), math.MaxInt64))
+}
+
+func pendingBytes(current, base int64) int64 {
+	if base < 0 {
+		return addBytes(current, -base)
+	}
+	return max(0, current-base)
 }
 
 // delta is family f's unreported traffic, never negative.
 func (e *trafficEntry) delta(f statFamily) counters {
 	return counters{
-		Up:   max(0, e.Current.Up-e.Base[f].Up),
-		Down: max(0, e.Current.Down-e.Base[f].Down),
+		Up:   pendingBytes(e.Current.Up, e.Base[f].Up),
+		Down: pendingBytes(e.Current.Down, e.Base[f].Down),
 	}
 }
 
 func (c counters) plus(other counters) counters {
-	return counters{Up: c.Up + other.Up, Down: c.Down + other.Down}
+	return counters{Up: addBytes(c.Up, other.Up), Down: addBytes(c.Down, other.Down)}
 }
 
 // lock takes the write lock when reset changes baselines, else the read lock,

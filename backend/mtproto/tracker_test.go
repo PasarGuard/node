@@ -2,6 +2,7 @@ package mtproto
 
 import (
 	"maps"
+	"math"
 	"testing"
 	"time"
 
@@ -258,4 +259,12 @@ func TestAbsentEntryWithPendingTrafficIsKept(t *testing.T) {
 	if remaining != 0 {
 		t.Errorf("%d entries remain after the pending traffic was reported", remaining)
 	}
+}
+
+func TestTrafficOverflowDoesNotDropAggregate(t *testing.T) {
+	tracker := newTrafficTracker()
+	tracker.Apply(metricsSnapshot(1, map[string]userMetrics{"a": traffic(math.MaxInt64, 1), "b": traffic(1, 1)}))
+	assertTraffic(t, tracker.AggregateStats(familyInbound, "mt", "mt", true), map[string]counters{"mt": {math.MaxInt64, 2}})
+	tracker.Apply(metricsSnapshot(2, map[string]userMetrics{"a": traffic(1, 0)}))
+	assertTraffic(t, tracker.UserStats("a", "mt", true), map[string]counters{"a": {math.MaxInt64, 1}})
 }
