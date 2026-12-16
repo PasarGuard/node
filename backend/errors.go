@@ -29,3 +29,9 @@ func IsRetryLater(err error) bool {
 	var retryLater *RetryLaterError
 	return errors.As(err, &retryLater)
 }
+
+// UserValidationError identifies a rejected user whose input does not
+// prevent the backend from processing subsequent users in a stream.
+type UserValidationError string
+
+func (e UserValidationError) Error() string { return string(e) }

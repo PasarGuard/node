@@ -198,20 +198,24 @@ func (c *Config) buildInboundUpdates(users []*common.User) (map[string]*Inbound,
 	return inboundByTag, updates
 }
 
-func (c *Config) updateUsers(users []*common.User) error {
+func (c *Config) updateUsers(users []*common.User) (bool, error) {
+	var hasUpdates bool
 	inboundByTag, updates := c.buildInboundUpdates(users)
+	var validationErr error
 	for tag, inbound := range inboundByTag {
 		update := updates[tag]
-		if len(update.errors) > 0 {
-			return update.errors[0]
+		if validationErr == nil && len(update.errors) > 0 {
+			validationErr = update.errors[0]
 		}
+		hasUpdates = hasUpdates || len(update.accounts) > 0
 		removeEmails := make([]string, 0, len(update.removeEmailSet))
 		for email := range update.removeEmailSet {
+			hasUpdates = hasUpdates || inbound.clients[email] != nil
 			removeEmails = append(removeEmails, email)
 		}
 		inbound.updateUsers(update.accounts, removeEmails)
 	}
-	return nil
+	return hasUpdates, validationErr
 }
 
 func (i *Inbound) updateUser(account api.Account) {

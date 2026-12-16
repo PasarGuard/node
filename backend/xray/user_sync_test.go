@@ -33,12 +33,13 @@ var recordingTags = []string{"vless", "vmess", "trojan", "ss", "ss2022", "hyster
 
 type recordingInboundService struct {
 	command.UnimplementedHandlerServiceServer
-	mu          sync.Mutex
-	operations  []string
-	failAdds    int
-	failRemoves int
-	addErr      error
-	lookup      *command.GetInboundUserResponse
+	mu             sync.Mutex
+	operations     []string
+	failAdds       int
+	failRemoves    int
+	cancelOnRemove context.CancelFunc
+	addErr         error
+	lookup         *command.GetInboundUserResponse
 }
 
 func (s *recordingInboundService) AlterInbound(_ context.Context, request *command.AlterInboundRequest) (*command.AlterInboundResponse, error) {
@@ -60,6 +61,10 @@ func (s *recordingInboundService) AlterInbound(_ context.Context, request *comma
 			return nil, s.addErr
 		}
 		return nil, errors.New("add rejected")
+	}
+	if operation == "remove" && s.cancelOnRemove != nil {
+		s.cancelOnRemove()
+		s.cancelOnRemove = nil
 	}
 	if operation == "remove" && s.failRemoves > 0 {
 		s.failRemoves--
@@ -506,5 +511,47 @@ func TestWireguardAddOutcome(t *testing.T) {
 			}
 			assertOrdered(t, s.takeOrdered())
 		})
+	}
+}
+
+func TestInitialGrantSurvivesFailedCleanup(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		x, s := newRecordingXray(t)
+		x.config.InboundConfigs = x.config.InboundConfigs[:1]
+		user := recordingUser("alice", "vless")
+		s.rejectNextRemove()
+		var err error
+		if batch {
+			err = x.UpdateUsers(t.Context(), []*common.User{user})
+		} else {
+			err = x.SyncUser(t.Context(), user)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertOrdered(t, s.takeOrdered(), "vless:remove", "vless:add")
+		if err := x.SyncUser(t.Context(), user); err != nil {
+			t.Fatal(err)
+		}
+		assertOrdered(t, s.takeOrdered())
+	}
+}
+
+func TestUpdateUsersFinishesRevocationsAfterCancellation(t *testing.T) {
+	x, s := newRecordingXray(t)
+	x.config.InboundConfigs = x.config.InboundConfigs[:1]
+	x.config.syncUsers([]*common.User{recordingUser("alice", "vless"), recordingUser("bob", "vless")})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.cancelOnRemove = cancel
+	users := []*common.User{recordingUser("alice"), recordingUser("bob"), recordingUser("carol", "vless")}
+	if err := x.UpdateUsers(ctx, users); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	if got := s.take(); len(got) < 2 || slices.Contains(got, "vless:add") {
+		t.Fatalf("unexpected operations: %v", got)
+	}
+	if len(x.config.InboundConfigs[0].clients) != 0 {
+		t.Fatal("canceled batch left a revoked user in restart state")
 	}
 }

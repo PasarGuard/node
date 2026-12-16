@@ -10,20 +10,29 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
 	"github.com/pasarguard/node/controller"
 )
 
 func (s *Service) SyncUser(stream grpc.ClientStreamingServer[common.User, common.Empty]) error {
-	backend, err := s.backend()
+	back, err := s.backend()
 	if err != nil {
 		return err
 	}
 
+	// Keep only the first input failure while draining later updates.
+	var validationErr error
 	for {
 		user, err := stream.Recv()
-		if err != nil {
+		if err == io.EOF {
+			if validationErr != nil {
+				return validationErr
+			}
 			return stream.SendAndClose(&common.Empty{})
+		}
+		if err != nil {
+			return err
 		}
 
 		if user.GetEmail() == "" {
@@ -32,9 +41,14 @@ func (s *Service) SyncUser(stream grpc.ClientStreamingServer[common.User, common
 
 		log.Printf("Got user: %v", user.GetEmail())
 
-		if err = backend.SyncUser(stream.Context(), user); err != nil {
+		if err = back.SyncUser(stream.Context(), user); err != nil {
 			log.Printf("Error syncing user: %v", err)
-			return status.Errorf(syncErrorCode(err), "failed to update user: %v", err)
+			if _, ok := err.(backend.UserValidationError); !ok {
+				return status.Errorf(syncErrorCode(err), "failed to update user: %v", err)
+			}
+			if validationErr == nil {
+				validationErr = status.Errorf(syncErrorCode(err), "failed to update user: %v", err)
+			}
 		}
 	}
 }

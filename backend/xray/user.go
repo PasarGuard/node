@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/backend/xray/api"
 	"github.com/pasarguard/node/common"
 )
@@ -248,7 +249,8 @@ func addOutcomeUncertain(err error) bool {
 // holds syncMu, so the immutable previous account remains valid across RPCs.
 func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, next api.Account) error {
 	inbound.mu.RLock()
-	previous, _ := committedAccount(inbound.clients[email]).(*api.WireguardAccount)
+	cached := inbound.clients[email]
+	previous, _ := committedAccount(cached).(*api.WireguardAccount)
 	inbound.mu.RUnlock()
 
 	remove := true
@@ -256,8 +258,10 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 		remove = previous != nil && wireguardPeerReplaced(previous, peer)
 	}
 	if remove {
-		// A previous removal may have succeeded even if its reply was lost.
-		if err := x.handler.RemoveInboundUser(ctx, inbound.Tag, email); err != nil &&
+		// Cleanup before a first grant is best effort. For replacements and
+		// revocations, a lost removal reply requires confirmation of absence.
+		required := next == nil || cached != nil
+		if err := x.handler.RemoveInboundUser(ctx, inbound.Tag, email); err != nil && required &&
 			(inbound.Protocol == Wireguard || !x.handler.InboundUserAbsent(ctx, inbound.Tag, email)) {
 			return fmt.Errorf("remove user %s from inbound %s: %w", email, inbound.Tag, err)
 		}
@@ -296,6 +300,7 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 	inbounds := x.config.InboundConfigs
 
 	var errMessage strings.Builder
+	var applyFailed bool
 
 	userInbounds := user.GetInbounds()
 
@@ -320,12 +325,16 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 		}
 
 		if err := x.applyUser(ctx, inbound, user.GetEmail(), account); err != nil {
+			applyFailed = true
 			errMessage.WriteString("\n" + err.Error())
 		}
 	}
 
-	if errMessage.String() != "" {
+	if applyFailed {
 		return errors.New("failed to add user:" + errMessage.String())
+	}
+	if errMessage.Len() != 0 {
+		return backend.UserValidationError("failed to add user:" + errMessage.String())
 	}
 	return nil
 }
@@ -408,18 +417,35 @@ func (x *Xray) UpdateUsers(ctx context.Context, users []*common.User) error {
 	inboundByTag, updates := x.config.buildInboundUpdates(users)
 	var errMessage strings.Builder
 
+	// Finish revocations before grants. If the caller leaves mid-batch, give
+	// outstanding removals one shared grace period under syncMu so they
+	// cannot race a later grant. Never extend the deadline for additions.
+	removeCtx := ctx
+	var cancel context.CancelFunc
+	for tag, update := range updates {
+		inbound := inboundByTag[tag]
+		for email := range update.removeEmailSet {
+			err := x.applyUser(removeCtx, inbound, email, nil)
+			if err != nil && cancel == nil && ctx.Err() != nil {
+				removeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				err = x.applyUser(removeCtx, inbound, email, nil)
+			}
+			if removeCtx.Err() != nil && cancel != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				errMessage.WriteString("\n" + err.Error())
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	for tag, update := range updates {
 		inbound := inboundByTag[tag]
 		for _, err := range update.errors {
 			errMessage.WriteString("\n" + err.Error())
-		}
-		for email := range update.removeEmailSet {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := x.applyUser(ctx, inbound, email, nil); err != nil {
-				errMessage.WriteString("\n" + err.Error())
-			}
 		}
 		for _, account := range inbound.changedAccounts(update.accounts) {
 			if err := ctx.Err(); err != nil {
@@ -453,8 +479,12 @@ func (x *Xray) UpdateUsersAndRestart(ctx context.Context, users []*common.User) 
 		return err
 	}
 
-	if err := candidate.updateUsers(users); err != nil {
+	hasUpdates, validationErr := candidate.updateUsers(users)
+	if validationErr != nil && !hasUpdates {
+		return validationErr
+	}
+	if err := x.applyConfigWithRestart(ctx, candidate); err != nil {
 		return err
 	}
-	return x.applyConfigWithRestart(ctx, candidate)
+	return validationErr
 }
