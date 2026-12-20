@@ -473,3 +473,27 @@ func TestCanceledCoupledTransfersKeepBothOwners(t *testing.T) {
 		t.Fatal("targeted removal left orphaned peers")
 	}
 }
+
+func TestCanceledTransferStillRevokesPreviousOwner(t *testing.T) {
+	k := newCounterKernel()
+	wg := newCounterTestWG(t, k)
+	key := mustGeneratePublicKey(t)
+	if err := wg.SyncUser(t.Context(), counterTestUser("alice", key, "10.74.0.2/32")); err != nil {
+		t.Fatal(err)
+	}
+	k.move(t, key, 7)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := wg.UpdateUsers(ctx, []*common.User{{Email: "alice"}, counterTestUser("bob", key, "10.74.0.3/32")})
+	if err != context.Canceled {
+		t.Fatalf("expected skipped grant, got %v", err)
+	}
+	device, _ := k.Device("")
+	if len(device.Peers) != 0 || len(wg.peerStore.GetAll()) != 0 {
+		t.Fatal("skipped transfer suppressed Alice's revocation")
+	}
+	entry := wg.statsTracker.GetStatsEntries([]string{key})[key]
+	if entry == nil || !entry.IsDeleted || entry.Email != "alice" || entry.CurrentRx-entry.BaseRx != 7 {
+		t.Fatalf("incorrect final accounting: %+v", entry)
+	}
+}

@@ -87,13 +87,13 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 				continue
 			}
 			syncErr = ctx.Err()
-			// A deferred key stays with its owner. Defer any transfer into
-			// that owner's slot too, following the chain until it ends or cycles.
+			// Defer dependent transfers together. Keep the existing keys
+			// until the email filter below distinguishes owners with skipped
+			// assignments from those explicitly losing access.
 			for desiredPeers[key] != nil {
 				delete(touchedEmails, desiredPeers[key].Email)
 				delete(desiredPeers, key)
 				current := existingSubset[key]
-				delete(existingSubset, key)
 				if current == nil {
 					break
 				}
