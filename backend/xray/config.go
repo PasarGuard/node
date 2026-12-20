@@ -207,10 +207,10 @@ func (c *Config) updateUsers(users []*common.User) (bool, error) {
 		if validationErr == nil && len(update.errors) > 0 {
 			validationErr = update.errors[0]
 		}
-		hasUpdates = hasUpdates || len(update.accounts) > 0
+		// An omitted restart entry does not prove that the live removal succeeded.
+		hasUpdates = hasUpdates || len(update.accounts) > 0 || len(update.removeEmailSet) > 0
 		removeEmails := make([]string, 0, len(update.removeEmailSet))
 		for email := range update.removeEmailSet {
-			hasUpdates = hasUpdates || inbound.clients[email] != nil
 			removeEmails = append(removeEmails, email)
 		}
 		inbound.updateUsers(update.accounts, removeEmails)
@@ -522,6 +522,9 @@ func snapshotInboundForSerialization(inbound *Inbound) *Inbound {
 	case Wireguard:
 		peers := make([]*api.WireguardAccount, 0, len(inbound.clients))
 		for _, account := range inbound.clients {
+			if account == nil { // Pending removal, retained only for live retries.
+				continue
+			}
 			if a, ok := committedAccount(account).(*api.WireguardAccount); ok {
 				peers = append(peers, a)
 			}

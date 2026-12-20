@@ -41,6 +41,7 @@ type recordingInboundService struct {
 	cancelOnRemove context.CancelFunc
 	stallRetry     bool
 	addErr         error
+	removeErr      error
 	lookup         *command.GetInboundUserResponse
 }
 
@@ -74,6 +75,9 @@ func (s *recordingInboundService) AlterInbound(ctx context.Context, request *com
 	}
 	if operation == "remove" && s.failRemoves > 0 {
 		s.failRemoves--
+		if s.removeErr != nil {
+			return nil, s.removeErr
+		}
 		return nil, errors.New("remove rejected")
 	}
 	return &command.AlterInboundResponse{}, nil
@@ -621,4 +625,73 @@ func TestUnconfirmedRemovalIsUserSpecific(t *testing.T) {
 	if !errors.As(err, &removal) {
 		t.Fatalf("expected user removal error, got %v", err)
 	}
+}
+
+func TestAmbiguousWireguardRemoval(t *testing.T) {
+	for _, rotate := range []bool{false, true} {
+		x, s := newWireguardXray(t)
+		x.config.syncUsers([]*common.User{wireguardUser("alice", wireguardKey(1), "")})
+		next := wireguardUser("alice", wireguardKey(2), "")
+		requested := next
+		if !rotate {
+			requested = &common.User{Email: "alice"}
+		}
+		s.removeErr = status.Error(codes.Unavailable, "reply lost")
+		s.rejectNextRemove()
+		if err := x.SyncUser(t.Context(), requested); err == nil {
+			t.Fatal("expected removal error")
+		}
+		assertOrdered(t, s.takeOrdered(), "wg:remove")
+		clone, err := x.config.Clone()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if peers := snapshotInboundForSerialization(clone.InboundConfigs[0]).Settings["peers"].([]*api.WireguardAccount); len(peers) != 0 {
+			t.Fatal("restart would restore an unconfirmed peer")
+		}
+		x.setConfig(clone)
+		if err := x.SyncUser(t.Context(), next); err != nil {
+			t.Fatal(err)
+		}
+		assertOrdered(t, s.takeOrdered(), "wg:remove", "wg:add")
+	}
+}
+
+func TestReplacementAfterLostRemovalReply(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		x, s := newRecordingXray(t)
+		x.config.InboundConfigs = x.config.InboundConfigs[:1]
+		user := recordingUser("alice", "vless")
+		x.config.syncUsers([]*common.User{user})
+		user.Proxies.Vless.Flow = ""
+		s.removeErr = status.Error(codes.Unavailable, "reply lost")
+		s.rejectNextRemove()
+		var err error
+		if batch {
+			err = x.UpdateUsers(t.Context(), []*common.User{user})
+		} else {
+			err = x.SyncUser(t.Context(), user)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertOrdered(t, s.takeOrdered(), "vless:remove", "vless:lookup:alice", "vless:add")
+	}
+}
+
+func TestLostRemovalAndFailedAddRemainUserSpecific(t *testing.T) {
+	x, s := newRecordingXray(t)
+	x.config.InboundConfigs = x.config.InboundConfigs[:1]
+	user := recordingUser("alice", "vless")
+	x.config.syncUsers([]*common.User{user})
+	user.Proxies.Vless.Flow = ""
+	s.removeErr = status.Error(codes.DeadlineExceeded, "reply lost")
+	s.rejectNextRemove()
+	s.rejectNextAdd()
+	err := x.SyncUser(t.Context(), user)
+	var removal backend.UserRemovalError
+	if !errors.As(err, &removal) || !strings.Contains(err.Error(), "add rejected") {
+		t.Fatalf("expected stream-safe replacement error, got %v", err)
+	}
+	assertOrdered(t, s.takeOrdered(), "vless:remove", "vless:lookup:alice", "vless:add")
 }

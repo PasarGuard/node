@@ -237,7 +237,7 @@ func wireguardPeerReplaced(current, next *api.WireguardAccount) bool {
 }
 
 // Xray returns ordinary application rejections as codes.Unknown.
-func addOutcomeUncertain(err error) bool {
+func rpcOutcomeUncertain(err error) bool {
 	switch status.Code(err) {
 	case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
 		return true
@@ -257,13 +257,26 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 	if peer, ok := next.(*api.WireguardAccount); ok {
 		remove = known && (previous == nil || wireguardPeerReplaced(previous, peer))
 	}
+	var lostRemoval error
 	if remove {
-		// Cleanup before a first grant is best effort. For replacements and
-		// revocations, a lost removal reply requires confirmation of absence.
-		required := next == nil || known
-		if err := x.handler.RemoveInboundUser(ctx, inbound.Tag, email); err != nil && required &&
-			(inbound.Protocol == Wireguard || !x.handler.InboundUserAbsent(ctx, inbound.Tag, email)) {
-			return fmt.Errorf("remove user %s from inbound %s: %w", email, inbound.Tag, err)
+		err := x.handler.RemoveInboundUser(ctx, inbound.Tag, email)
+		if err != nil && (next == nil || known) {
+			failure := fmt.Errorf("remove user %s from inbound %s: %w", email, inbound.Tag, err)
+			if inbound.Protocol == Wireguard {
+				if rpcOutcomeUncertain(err) {
+					inbound.excludeRevokedUser(email)
+				}
+				return failure
+			}
+			absent, confirmed := x.handler.InboundUserAbsent(ctx, inbound.Tag, email)
+			if !absent {
+				if next == nil || confirmed || !rpcOutcomeUncertain(err) {
+					return backend.UserRemovalError(failure.Error())
+				}
+				// A lost reply and failed lookup can leave the slot empty.
+				// Let Xray decide whether the replacement can be added.
+				lostRemoval = failure
+			}
 		}
 	}
 	if next == nil {
@@ -276,8 +289,11 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 		// updates have no removal, so keep the previous peer on failure.
 		if remove {
 			inbound.removeUser(email)
-		} else if previous != nil && addOutcomeUncertain(err) {
+		} else if previous != nil && rpcOutcomeUncertain(err) {
 			inbound.markUncertain(previous)
+		}
+		if lostRemoval != nil {
+			return backend.UserRemovalError(errors.Join(lostRemoval, err).Error())
 		}
 		return err
 	}
@@ -300,10 +316,15 @@ func (x *Xray) revoke(ctx context.Context, inbound *Inbound, email string, deadl
 	if remaining := time.Until(*deadline); remaining > 0 {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(remaining, time.Second))
 		defer cancel()
-		if err := x.applyUser(cleanup, inbound, email, nil); err == nil {
-			return nil
+		if err := x.applyUser(cleanup, inbound, email, nil); err == nil || inbound.Protocol == Wireguard {
+			return err
 		}
 	}
+	inbound.excludeRevokedUser(email)
+	return ctx.Err()
+}
+
+func (inbound *Inbound) excludeRevokedUser(email string) {
 	// Even when the live removal cannot finish, a restart must revoke access.
 	// WireGuard adds are keyed by public key. Remember to remove by email
 	// before a future grant so a still-live old key cannot survive rotation.
@@ -314,7 +335,6 @@ func (x *Xray) revoke(ctx context.Context, inbound *Inbound, email string, deadl
 		delete(inbound.clients, email)
 	}
 	inbound.mu.Unlock()
-	return ctx.Err()
 }
 
 func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
@@ -363,7 +383,11 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 			continue
 		}
 		if err := x.applyUser(ctx, inbound, user.GetEmail(), account); err != nil {
-			grantFailed = true
+			if _, ok := err.(backend.UserRemovalError); ok {
+				removalFailed = true
+			} else {
+				grantFailed = true
+			}
 			errMessage.WriteString("\n" + err.Error())
 		}
 	}

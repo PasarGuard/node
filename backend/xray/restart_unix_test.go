@@ -378,3 +378,15 @@ func TestRestartCandidateKeepsInvalidAccountAndRevokesOthers(t *testing.T) {
 		t.Fatal("revocation skipped")
 	}
 }
+
+func TestRestartEnforcesUncachedRevocationDespiteValidationError(t *testing.T) {
+	stats := &fakeStatsService{}
+	stats.healthy.Store(true)
+	x := newFakeCoreXray(t, stats)
+	x.config.InboundConfigs = []*Inbound{{Tag: "vless", Protocol: Vless, Settings: map[string]any{}}}
+	invalid := recordingUser("alice", "vless")
+	invalid.Proxies.Vless.Id = "bad"
+	if err := x.UpdateUsersAndRestart(t.Context(), []*common.User{invalid, recordingUser("bob")}); err == nil || !x.core.Started() {
+		t.Fatalf("expected restart and validation error, got %v", err)
+	}
+}
