@@ -497,3 +497,30 @@ func TestCanceledTransferStillRevokesPreviousOwner(t *testing.T) {
 		t.Fatalf("incorrect final accounting: %+v", entry)
 	}
 }
+
+func TestCanceledPartialSyncPreservesPrefixOwners(t *testing.T) {
+	wg := newCounterTestWG(t, newCounterKernel())
+	a, b, c := mustGeneratePublicKey(t), mustGeneratePublicKey(t), mustGeneratePublicKey(t)
+	if err := wg.UpdateUsers(t.Context(), []*common.User{
+		counterTestUser("alice", a, "10.74.0.2/32"),
+		counterTestUser("bob", b, "10.74.0.0/25"),
+		counterTestUser("carol", c, "10.74.0.128/25"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := wg.UpdateUsers(ctx, []*common.User{
+		counterTestUser("alice", a, "10.74.0.3/32"),
+		counterTestUser("bob", b, "10.74.0.2/32"),
+		counterTestUser("carol", c, "10.74.0.130/32"),
+	})
+	if err != context.Canceled {
+		t.Fatalf("expected deferred grant, got %v", err)
+	}
+	for email, want := range map[string]string{"alice": "10.74.0.2/32", "bob": "10.74.0.0/25", "carol": "10.74.0.130/32"} {
+		if peer := wg.peerStore.GetByEmail(email); peer == nil || len(peer.AllowedIPs) != 1 || peer.AllowedIPs[0].String() != want {
+			t.Errorf("%s: expected %s, got %+v", email, want, peer)
+		}
+	}
+}

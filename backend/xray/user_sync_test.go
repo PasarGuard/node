@@ -775,3 +775,56 @@ func TestRejectedCanceledCleanupExcludesPeerFromRestart(t *testing.T) {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
 }
+
+func TestCanceledRotationRevokesOldCredential(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		x, s := newRecordingXray(t)
+		x.config.InboundConfigs = x.config.InboundConfigs[:3]
+		x.config.syncUsers([]*common.User{recordingUser("alice", "vless", "trojan")})
+		next := recordingUser("alice", "trojan")
+		next.Proxies.Trojan.Password = "replacement"
+		ctx, cancel := context.WithCancel(t.Context())
+		s.cancelOnRemove = cancel
+		var err error
+		if batch {
+			err = x.UpdateUsers(ctx, []*common.User{next})
+		} else {
+			err = x.SyncUser(ctx, next)
+		}
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation, got %v", err)
+		}
+		ops := s.take()
+		if !slices.Contains(ops, "trojan:remove") || slices.Contains(ops, "trojan:add") || x.config.InboundConfigs[2].clients["alice"] != nil {
+			t.Errorf("batch=%v: rotation did not revoke only the old credential: %v", batch, ops)
+		}
+	}
+}
+
+func TestCanceledCleanupCannotWidenUncertainPeer(t *testing.T) {
+	x, s := newWireguardXray(t)
+	key := wireguardKey(1)
+	x.config.syncUsers([]*common.User{wireguardUser("alice", key, "", "10.0.0.0/24")})
+	s.addErr = status.Error(codes.Unavailable, "lost reply")
+	s.rejectNextAdd()
+	if err := x.SyncUser(t.Context(), wireguardUser("alice", key, "", "10.0.0.2/32")); err == nil {
+		t.Fatal("expected uncertain update")
+	}
+	assertOrdered(t, s.takeOrdered(), "wg:add")
+	next, err := api.NewWireguardAccount(wireguardUser("alice", key, "", "10.0.0.0/25"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	inbound := x.config.InboundConfigs[0]
+	var deadline time.Time
+	if err := x.applyChange(ctx, inbound, "alice", next, &deadline); !errors.Is(err, context.Canceled) {
+		t.Errorf("expected deferred update, got %v", err)
+	}
+	if err := x.applyChange(ctx, inbound, "alice", nil, &deadline); err != nil {
+		t.Fatal(err)
+	}
+	assertOrdered(t, s.takeOrdered(), "wg:remove")
+}

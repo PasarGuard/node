@@ -73,39 +73,8 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	// Filter both sides of skipped grants so a rotation cannot become a deletion.
 	var syncErr error
 	if ctx.Err() != nil {
-		var incoming map[string]string
-		if transferred {
-			incoming = make(map[string]string)
-			for key, next := range desiredPeers {
-				if current := existingSubset[key]; current != nil && current.Email != next.Email {
-					incoming[next.Email] = key
-				}
-			}
-		}
-		for key, next := range desiredPeers {
-			if current := existingSubset[key]; current != nil && allowedIPsCovered(current, next) {
-				continue
-			}
+		if filterDeferredPeers(existingSubset, desiredPeers, touchedEmails) {
 			syncErr = ctx.Err()
-			// Defer dependent transfers together. Keep the existing keys
-			// until the email filter below distinguishes owners with skipped
-			// assignments from those explicitly losing access.
-			for desiredPeers[key] != nil {
-				delete(touchedEmails, desiredPeers[key].Email)
-				delete(desiredPeers, key)
-				current := existingSubset[key]
-				if current == nil {
-					break
-				}
-				key = incoming[current.Email]
-			}
-		}
-		if syncErr != nil {
-			for key, current := range existingSubset {
-				if _, apply := touchedEmails[current.Email]; !apply && desiredPeers[key] == nil {
-					delete(existingSubset, key)
-				}
-			}
 			diff, err = wg.buildSyncDiff(existingSubset, desiredPeers)
 			if err != nil {
 				return err
@@ -137,6 +106,71 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	}
 
 	return syncErr
+}
+
+// filterDeferredPeers leaves skipped peers untouched by the rebuilt diff.
+func filterDeferredPeers(existing map[string]*PeerInfo, desired map[string]*DesiredPeer, touched map[string]struct{}) bool {
+	var pending []string
+	for key, next := range desired {
+		if current := existing[key]; current == nil || !allowedIPsCovered(current, next) {
+			pending = append(pending, key)
+		}
+	}
+	if len(pending) == 0 {
+		return false
+	}
+
+	oldKey := make(map[string]string, len(existing))
+	for key, peer := range existing {
+		oldKey[peer.Email] = key
+	}
+	incoming := make(map[string]string)
+	claims := make(map[string]string)
+	for key, next := range desired {
+		if current := existing[key]; current != nil && current.Email != next.Email {
+			incoming[next.Email] = key
+		}
+		for _, prefix := range next.AllowedIPNets {
+			claims[prefix.String()] = key
+		}
+	}
+
+	// A skipped owner keeps its old peer only if the key isn't reassigned.
+	// Its prefixes then stay occupied, which can defer further updates.
+	keep := func(key string) {
+		current := existing[key]
+		if current == nil || desired[key] != nil {
+			return
+		}
+		if _, apply := touched[current.Email]; apply {
+			return
+		}
+		delete(existing, key)
+		for _, prefix := range current.AllowedIPs {
+			if claimant := claims[prefix.String()]; desired[claimant] != nil {
+				pending = append(pending, claimant)
+			}
+		}
+	}
+	for len(pending) > 0 {
+		key := pending[0]
+		pending = pending[1:]
+		next := desired[key]
+		if next == nil {
+			continue
+		}
+		delete(desired, key)
+		delete(touched, next.Email)
+		if current := existing[key]; current != nil {
+			if transfer := incoming[current.Email]; desired[transfer] != nil {
+				pending = append(pending, transfer)
+			}
+		}
+		// Either side of a transfer may have been deferred first.
+		keep(key)
+		keep(oldKey[next.Email])
+	}
+	return true
 }
 
 // Every requested network must fit inside a previously authorized network.

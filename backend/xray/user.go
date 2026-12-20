@@ -306,7 +306,9 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 // address or change credentials. Compare networks, including subnet changes.
 func (i *Inbound) narrowsPeer(next *api.WireguardAccount) bool {
 	i.mu.RLock()
-	old, _ := committedAccount(i.clients[next.GetEmail()]).(*api.WireguardAccount)
+	// An uncertain update may already have narrowed the live policy.
+	// Only a confirmed account can authorize a detached add.
+	old, _ := i.clients[next.GetEmail()].(*api.WireguardAccount)
 	i.mu.RUnlock()
 	if old == nil || old.PublicKey != next.PublicKey || old.PreSharedKey != next.PreSharedKey {
 		return false
@@ -333,9 +335,19 @@ func (x *Xray) applyChange(ctx context.Context, inbound *Inbound, email string, 
 		}
 	}
 	if next != nil {
-		peer, ok := next.(*api.WireguardAccount)
-		if !ok || !inbound.narrowsPeer(peer) {
-			return ctx.Err()
+		if peer, ok := next.(*api.WireguardAccount); ok {
+			if !inbound.narrowsPeer(peer) {
+				return ctx.Err()
+			}
+		} else {
+			// A rotation still revokes the old credential. Skip fresh grants.
+			inbound.mu.RLock()
+			current := inbound.clients[email]
+			inbound.mu.RUnlock()
+			if current == nil {
+				return ctx.Err()
+			}
+			next = nil
 		}
 	}
 	if deadline.IsZero() {
@@ -515,9 +527,6 @@ func (x *Xray) UpdateUsers(ctx context.Context, users []*common.User) error {
 	}
 	for tag, update := range updates {
 		inbound := inboundByTag[tag]
-		if ctx.Err() != nil && inbound.Protocol != Wireguard {
-			continue
-		}
 		for _, err := range update.errors {
 			errMessage.WriteString("\n" + err.Error())
 		}
