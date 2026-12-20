@@ -3,6 +3,7 @@ package wireguard
 import (
 	"context"
 	"fmt"
+	"net"
 
 	"github.com/pasarguard/node/common"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
@@ -68,28 +69,30 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 		}
 		wg.samplePeersLocked(context.WithoutCancel(ctx), true, only)
 	}
-	// Finish explicit revocations even when the request expired in the
-	// queue or during sampling. Never apply canceled grants or split a
-	// key rotation by removing the old key without its replacement.
+	// On cancellation retain revocations, same-key reductions and transfers.
+	// Filter both sides of skipped grants so a rotation cannot become a deletion.
 	var syncErr error
 	if ctx.Err() != nil {
-		// Use the same validated, in-range assignments as the live diff.
-		for _, peer := range desiredPeers {
-			delete(touchedEmails, peer.Email)
+		for key, next := range desiredPeers {
+			if current := existingSubset[key]; current != nil && allowedIPsCovered(current, next) {
+				continue
+			}
+			syncErr = ctx.Err()
+			delete(desiredPeers, key)
+			delete(existingSubset, key)
+			delete(touchedEmails, next.Email)
 		}
-		for key, peer := range existingSubset {
-			if _, revoked := touchedEmails[peer.Email]; !revoked {
-				delete(existingSubset, key)
+		if syncErr != nil {
+			for key, current := range existingSubset {
+				if _, apply := touchedEmails[current.Email]; !apply && desiredPeers[key] == nil {
+					delete(existingSubset, key)
+				}
+			}
+			diff, err = wg.buildSyncDiff(existingSubset, desiredPeers)
+			if err != nil {
+				return err
 			}
 		}
-		if len(existingSubset) == 0 {
-			return ctx.Err()
-		}
-		if len(diff.UpsertPeers) != 0 {
-			syncErr = ctx.Err()
-		}
-		diff.RemoveKeys, diff.PeerConfigs = buildRemoveConfigsForPeers(existingSubset)
-		diff.UpsertPeers = nil
 	}
 	if len(diff.PeerConfigs) > 0 {
 		wg.mu.RLock()
@@ -116,4 +119,21 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	}
 
 	return syncErr
+}
+
+// Every requested network must fit inside a previously authorized network.
+func allowedIPsCovered(current *PeerInfo, next *DesiredPeer) bool {
+	for i := range next.AllowedIPNets {
+		covered := false
+		for j := range current.AllowedIPs {
+			if peerIPAllowedOnInterface(&next.AllowedIPNets[i], []*net.IPNet{&current.AllowedIPs[j]}) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
 }

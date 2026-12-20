@@ -398,3 +398,42 @@ func TestCancelledPartialSyncRevokesOutOfRangePeer(t *testing.T) {
 		t.Fatal("out-of-range peer still authorized")
 	}
 }
+
+func TestCanceledSameKeyUpdates(t *testing.T) {
+	for _, transfer := range []bool{false, true} {
+		k := newCounterKernel()
+		wg := newCounterTestWG(t, k)
+		key := mustGeneratePublicKey(t)
+		old := counterTestUser("alice", key, "10.74.0.2/32")
+		if !transfer {
+			old.Proxies.Wireguard.PeerIps = append(old.Proxies.Wireguard.PeerIps, "10.74.0.3/32")
+		}
+		if err := wg.SyncUser(t.Context(), old); err != nil {
+			t.Fatal(err)
+		}
+		k.move(t, key, 7)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		next := counterTestUser("alice", key, "10.74.0.2/32")
+		users := []*common.User{next}
+		if transfer {
+			next.Email = "bob"
+			users = append(users, &common.User{Email: "alice"})
+		}
+		var replaced bool
+		wg.manager.client = &fakeWGClient{deviceFn: k.Device, configureDeviceFn: func(name string, cfg wgtypes.Config) error {
+			for _, p := range cfg.Peers {
+				replaced = p.ReplaceAllowedIPs && len(p.AllowedIPs) == 1
+			}
+			return k.ConfigureDevice(name, cfg)
+		}}
+		if err := wg.UpdateUsers(ctx, users); err != nil {
+			t.Fatal(err)
+		}
+		peer := wg.peerStore.GetByEmail(next.Email)
+		device, _ := k.Device("")
+		if peer == nil || len(peer.AllowedIPs) != 1 || len(device.Peers) != 1 || device.Peers[0].ReceiveBytes != 7 || replaced == transfer {
+			t.Fatalf("incorrect same-key update, transfer=%v", transfer)
+		}
+	}
+}
