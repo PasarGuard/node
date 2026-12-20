@@ -38,6 +38,7 @@ type recordingInboundService struct {
 	operations     []string
 	failAdds       int
 	failRemoves    int
+	cancelOnAdd    context.CancelFunc
 	cancelOnRemove context.CancelFunc
 	stallRetry     bool
 	addErr         error
@@ -58,6 +59,11 @@ func (s *recordingInboundService) AlterInbound(ctx context.Context, request *com
 	}
 	s.operations = append(s.operations, request.GetTag()+":"+operation)
 
+	if operation == "add" && s.cancelOnAdd != nil {
+		s.cancelOnAdd()
+		s.cancelOnAdd = nil
+		return nil, context.Canceled
+	}
 	if operation == "add" && s.failAdds > 0 {
 		s.failAdds--
 		if s.addErr != nil {
@@ -884,6 +890,60 @@ func TestCanceledWireguardPSKRotation(t *testing.T) {
 		ops := s.take()
 		if !slices.Contains(ops, "wg:remove") || slices.Contains(ops, "wg:add") || wg.clients["alice"] != nil {
 			t.Fatalf("batch=%v: expected removal only and no restart entry, got %v", batch, ops)
+		}
+	}
+}
+
+func TestUpdateUsersLastEmailWins(t *testing.T) {
+	x, s := newRecordingXray(t)
+	x.config.InboundConfigs = x.config.InboundConfigs[:1]
+	grant, revoke := recordingUser("alice", "vless"), recordingUser("alice")
+	x.config.syncUsers([]*common.User{grant})
+	if err := x.UpdateUsers(t.Context(), []*common.User{revoke, grant}); err != nil {
+		t.Fatal(err)
+	}
+	assertOrdered(t, s.takeOrdered())
+	if err := x.UpdateUsers(t.Context(), []*common.User{grant, revoke}); err != nil {
+		t.Fatal(err)
+	}
+	assertOrdered(t, s.takeOrdered(), "vless:remove")
+	if len(x.config.InboundConfigs[0].clients) != 0 {
+		t.Fatal("revoked user survived in restart state")
+	}
+}
+
+func TestWireguardReductionCanceledDuringAdd(t *testing.T) {
+	for _, verified := range []bool{false, true} {
+		x, s := newWireguardXray(t)
+		inbound := x.config.InboundConfigs[0]
+		key := wireguardKey(1)
+		x.config.syncUsers([]*common.User{wireguardUser("alice", key, "", "10.0.0.0/24")})
+		next := wireguardUser("alice", key, "", "10.0.0.2/32")
+		if verified {
+			message, err := inbound.clients["alice"].Message()
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.lookup = &command.GetInboundUserResponse{Users: []*protocol.User{{Email: "alice", Account: message}}}
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		s.cancelOnAdd = cancel
+		err := x.SyncUser(ctx, next)
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		peers := snapshotInboundForSerialization(inbound).Settings["peers"].([]*api.WireguardAccount)
+		if verified {
+			assertOrdered(t, s.takeOrdered(), "wg:add", "wg:lookup:alice", "wg:add")
+			if len(peers) != 1 || !slices.Equal(peers[0].AllowedIPs, next.Proxies.Wireguard.PeerIps) {
+				t.Fatal("reduction missing")
+			}
+		} else {
+			assertOrdered(t, s.takeOrdered(), "wg:add", "wg:lookup:alice")
+			if len(peers) != 0 {
+				t.Fatal("unverified policy retained")
+			}
 		}
 	}
 }

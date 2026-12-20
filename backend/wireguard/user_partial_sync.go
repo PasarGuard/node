@@ -23,6 +23,55 @@ func (wg *WireGuard) buildExistingPeersSubsetForTouched(touchedEmails map[string
 }
 
 func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*common.User) error {
+	return wg.reconcilePartial(ctx, users, func(keys map[wgtypes.Key]struct{}) {
+		wg.samplePeersLocked(context.WithoutCancel(ctx), true, keys)
+	})
+}
+
+// Copy only the keys, avoiding a clone of each peer's AllowedIPs.
+func (ps *PeerStore) keysForUsers(users []*common.User) map[wgtypes.Key]struct{} {
+	sampled := make(map[wgtypes.Key]struct{}, len(users))
+	ps.mu.RLock()
+	for _, pending := range users {
+		key := ps.emailToKey[pending.GetEmail()]
+		if peer := ps.peers[key]; peer != nil {
+			sampled[peer.PublicKey] = struct{}{}
+		}
+	}
+	ps.mu.RUnlock()
+	return sampled
+}
+
+// SyncUserBatch preserves stream order and per-user validation. Share the
+// first destructive update's counter read across the remaining users while
+// syncMu keeps other syncs and periodic sampling out of the batch.
+func (wg *WireGuard) SyncUserBatch(ctx context.Context, users []*common.User) error {
+	wg.syncMu.Lock()
+	defer wg.syncMu.Unlock()
+
+	var sampled map[wgtypes.Key]struct{}
+	for i := range users {
+		err := wg.reconcilePartial(ctx, users[i:i+1], func(keys map[wgtypes.Key]struct{}) {
+			if sampled == nil {
+				sampled = wg.peerStore.keysForUsers(users[i:])
+				wg.samplePeersLocked(context.WithoutCancel(ctx), true, sampled)
+			}
+			for key := range keys {
+				if _, ok := sampled[key]; !ok {
+					// A repeated email may revoke a key created in this batch.
+					wg.samplePeersLocked(context.WithoutCancel(ctx), true, keys)
+				}
+				delete(sampled, key)
+			}
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (wg *WireGuard) reconcilePartial(ctx context.Context, users []*common.User, beforeRemoval func(map[wgtypes.Key]struct{})) error {
 	normalizedUsers := normalizeUsers(users)
 	// Every user in the request is touched, including ones normalizeUsers drops (empty
 	// peer_ips or no WireGuard credentials): the panel sends those when a user loses
@@ -67,7 +116,7 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 				only[peer.PublicKey] = struct{}{}
 			}
 		}
-		wg.samplePeersLocked(context.WithoutCancel(ctx), true, only)
+		beforeRemoval(only)
 	}
 	// On cancellation retain revocations, same-key reductions and transfers.
 	// Filter both sides of skipped grants so a rotation cannot become a deletion.

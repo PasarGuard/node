@@ -323,7 +323,15 @@ func narrowsPeer(old, next *api.WireguardAccount) bool {
 // Share a bounded cleanup window across removals and policy reductions.
 // Limit individual calls so a stalled RPC cannot consume the entire window.
 func (x *Xray) applyChange(ctx context.Context, inbound *Inbound, email string, next api.Account, deadline *time.Time) error {
+	// Only retry a lost reduction against a previously confirmed policy.
+	// An older uncertain update may already have narrowed it further.
+	var confirmedBeforeRPC bool
 	if ctx.Err() == nil {
+		if _, ok := next.(*api.WireguardAccount); ok {
+			inbound.mu.RLock()
+			_, confirmedBeforeRPC = inbound.clients[email].(*api.WireguardAccount)
+			inbound.mu.RUnlock()
+		}
 		err := x.applyUser(ctx, inbound, email, next)
 		if err == nil || ctx.Err() == nil {
 			return err
@@ -345,7 +353,7 @@ func (x *Xray) applyChange(ctx context.Context, inbound *Inbound, email string, 
 			case old.PreSharedKey != "" && peer.PreSharedKey != "" && !strings.EqualFold(old.PreSharedKey, peer.PreSharedKey):
 				// Revoke the old PSK without installing the replacement.
 				next = nil
-			case uncertain || !narrowsPeer(old, peer):
+			case (uncertain && !confirmedBeforeRPC) || !narrowsPeer(old, peer):
 				return ctx.Err()
 			}
 		} else {

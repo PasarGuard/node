@@ -21,6 +21,11 @@ func (s *Service) SyncUser(stream grpc.ClientStreamingServer[common.User, common
 		return err
 	}
 
+	if batch, ok := back.(interface {
+		SyncUserBatch(context.Context, []*common.User) error
+	}); ok {
+		return syncUserBatches(stream, batch.SyncUserBatch)
+	}
 	return syncUserStream(stream, back.SyncUser)
 }
 

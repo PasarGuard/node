@@ -16,6 +16,7 @@ import (
 // config starts at zero, ReplacePeers re-creates every peer and Remove drops one.
 type counterKernel struct {
 	mu    sync.Mutex
+	reads int
 	peers map[wgtypes.Key]*wgtypes.Peer
 }
 
@@ -46,6 +47,7 @@ func (k *counterKernel) Device(string) (*wgtypes.Device, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
+	k.reads++
 	device := &wgtypes.Device{}
 	for _, peer := range k.peers {
 		device.Peers = append(device.Peers, *peer)
@@ -521,6 +523,47 @@ func TestCanceledPartialSyncPreservesPrefixOwners(t *testing.T) {
 	for email, want := range map[string]string{"alice": "10.74.0.2/32", "bob": "10.74.0.0/25", "carol": "10.74.0.130/32"} {
 		if peer := wg.peerStore.GetByEmail(email); peer == nil || len(peer.AllowedIPs) != 1 || peer.AllowedIPs[0].String() != want {
 			t.Errorf("%s: expected %s, got %+v", email, want, peer)
+		}
+	}
+}
+
+func TestStreamBatchSharesRemovalAndRotationSample(t *testing.T) {
+	k := newCounterKernel()
+	wg := newCounterTestWG(t, k)
+	var updates []*common.User
+	for i := 0; i < 32; i++ {
+		email := fmt.Sprintf("user%d", i)
+		key := mustGeneratePublicKey(t)
+		ip := fmt.Sprintf("10.74.0.%d/32", i+2)
+		if err := wg.SyncUser(t.Context(), counterTestUser(email, key, ip)); err != nil {
+			t.Fatal(err)
+		}
+		k.move(t, key, 42)
+		if i%2 == 0 {
+			updates = append(updates, counterTestUser(email, key, ""))
+		} else {
+			updates = append(updates, counterTestUser(email, mustGeneratePublicKey(t), ip))
+		}
+	}
+	if err := wg.SyncUserBatch(t.Context(), updates); err != nil {
+		t.Fatal(err)
+	}
+	if k.reads != 1 {
+		t.Fatalf("got %d device reads, want 1", k.reads)
+	}
+	got := map[string]int64{}
+	for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {
+		if s.Type == "uplink" {
+			got[s.Name] += s.Value
+		}
+	}
+	for i, user := range updates {
+		if got[user.Email] != 42 {
+			t.Errorf("%s traffic = %d", user.Email, got[user.Email])
+		}
+		peer := wg.peerStore.GetByEmail(user.Email)
+		if (i%2 == 0 && peer != nil) || (i%2 == 1 && (peer == nil || peer.PublicKey.String() != user.Proxies.Wireguard.PublicKey)) {
+			t.Errorf("wrong peer for %s", user.Email)
 		}
 	}
 }

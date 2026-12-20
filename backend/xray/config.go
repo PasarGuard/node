@@ -167,7 +167,16 @@ func (c *Config) buildInboundUpdates(users []*common.User) (map[string]*Inbound,
 		targets = append(targets, target{inbound, updates[tag]})
 	}
 
+	// Resolve duplicates before splitting grants and revocations. Preserve
+	// the input order of the final updates without modifying the request.
+	last := make(map[string]int, len(users))
 	for index, user := range users {
+		last[user.GetEmail()] = index
+	}
+	for index, user := range users {
+		if last[user.GetEmail()] != index {
+			continue
+		}
 		var settings api.ProxySettings
 		for _, tag := range user.GetInbounds() {
 			if update := updates[tag]; update != nil {
