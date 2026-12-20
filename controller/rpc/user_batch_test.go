@@ -2,13 +2,19 @@ package rpc
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type batchStream struct {
@@ -65,6 +71,87 @@ func TestSyncUserBatchesFlushesWhileSenderPauses(t *testing.T) {
 		})
 		if err != nil || !stream.closed {
 			t.Fatalf("closed=%v err=%v", stream.closed, err)
+		}
+	})
+}
+
+func TestBatchStreamFailureScope(t *testing.T) {
+	for _, failure := range []error{backend.UserValidationError("bad user"), fmt.Errorf("wrapped: %w", backend.UserRemovalError("unconfirmed")), backend.RetryLater(backend.UserRemovalError("busy")), errors.New("grant failed")} {
+		synctest.Test(t, func(t *testing.T) {
+			stream := &batchStream{users: make([]*common.User, 1025)}
+			for i := range stream.users {
+				stream.users[i] = &common.User{Email: fmt.Sprint(i)}
+			}
+			seen := 0
+			err := syncUserBatches(stream, func(_ context.Context, users []*common.User) error {
+				for _, user := range users {
+					if user.Email != fmt.Sprint(seen) {
+						t.Fatal("out of order")
+					}
+					seen++
+				}
+				if seen == 1024 {
+					return failure
+				}
+				return backend.UserRemovalError("later error")
+			})
+			want := 1024
+			if backend.IsUserSyncError(failure) {
+				want++
+			}
+			if seen != want || stream.closed || status.Code(err) != syncErrorCode(failure) || !strings.Contains(err.Error(), failure.Error()) {
+				t.Fatalf("seen=%d err=%v", seen, err)
+			}
+		})
+	}
+}
+
+func TestStreamMissingEmailDrainsLaterUsers(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		stream := &batchStream{users: []*common.User{{}, {Email: "revoke"}}}
+		seen := 0
+		apply := func(_ context.Context, u []*common.User) error { seen += len(u); return nil }
+		var err error
+		if batch {
+			err = syncUserBatches(stream, apply)
+		} else {
+			err = syncUserStream(stream, func(ctx context.Context, u *common.User) error { return apply(ctx, []*common.User{u}) })
+		}
+		if err == nil || seen != 1 || stream.closed {
+			t.Fatalf("seen=%d err=%v", seen, err)
+		}
+	}
+}
+
+type canceledBatchStream struct {
+	*batchStream
+	ctx context.Context
+}
+
+func (s *canceledBatchStream) Context() context.Context { return s.ctx }
+
+func TestBatchCancellationDrainsReceivedRevocation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stream := &canceledBatchStream{&batchStream{users: make([]*common.User, 1025)}, ctx}
+		for i := range stream.users {
+			stream.users[i] = &common.User{Email: "grant"}
+		}
+		stream.users[1024].Email = "revoke"
+		var revoked bool
+		err := syncUserBatches(stream, func(got context.Context, users []*common.User) error {
+			if len(users) == 1024 {
+				// Wait until the receiver is blocked sending the remaining user.
+				synctest.Wait()
+				cancel()
+				return got.Err()
+			}
+			revoked = got.Err() == context.Canceled && len(users) == 1 && users[0].Email == "revoke"
+			return nil
+		})
+		if !revoked || status.Code(err) != codes.Canceled || stream.closed {
+			t.Fatalf("revoked=%v err=%v", revoked, err)
 		}
 	})
 }

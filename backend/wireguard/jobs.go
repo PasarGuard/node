@@ -57,9 +57,11 @@ func (wg *WireGuard) updateConnectedPeers(ctx context.Context) {
 // samplePeersLocked reads the peer counters into the tracker. The caller holds syncMu.
 // Before a ReplacePeers it reads every peer that has completed a handshake, not only the
 // recently active ones, because their counters are about to be destroyed.
-func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, only map[wgtypes.Key]struct{}) {
+// For targeted reads, true means every requested key was found and published.
+// Idle peers without counters need no tracker entry.
+func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, only map[wgtypes.Key]struct{}) bool {
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	wg.mu.RLock()
 	mgr := wg.manager
@@ -67,17 +69,17 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, on
 	wg.mu.RUnlock()
 
 	if mgr == nil || cfg == nil {
-		return
+		return false
 	}
 
 	device, err := mgr.GetDevice()
 	if err != nil {
 		wg.logStatsDeviceReadError(err)
-		return
+		return false
 	}
 
 	if device == nil || len(device.Peers) == 0 {
-		return
+		return false
 	}
 	activeHandshakeCutoff := time.Now().Add(-onlineActivityThreshold)
 
@@ -86,7 +88,7 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, on
 	if only == nil {
 		for i := range device.Peers {
 			if i&255 == 0 && ctx.Err() != nil {
-				return
+				return false
 			}
 			last := device.Peers[i].LastHandshakeTime
 			if !last.IsZero() && (beforeReset || !last.Before(activeHandshakeCutoff)) {
@@ -95,15 +97,27 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, on
 		}
 	}
 	if active == 0 || ctx.Err() != nil {
-		return
+		return false
 	}
+	idle := 0
 	samples := make([]stats.Sample, 0, active)
 	for i := range device.Peers {
 		if i&255 == 0 && ctx.Err() != nil {
-			return
+			return false
 		}
 		peer := &device.Peers[i]
-		if peer.LastHandshakeTime.IsZero() || (!beforeReset && peer.LastHandshakeTime.Before(activeHandshakeCutoff)) {
+		if peer.LastHandshakeTime.IsZero() {
+			if only == nil {
+				continue
+			}
+			if peer.ReceiveBytes == 0 && peer.TransmitBytes == 0 {
+				if _, ok := only[peer.PublicKey]; ok {
+					idle++
+				}
+				continue
+			}
+		}
+		if !beforeReset && peer.LastHandshakeTime.Before(activeHandshakeCutoff) {
 			continue
 		}
 		if only != nil {
@@ -135,9 +149,11 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, on
 	}
 
 	// Publish the whole batch or none of it.
-	if ctx.Err() == nil {
-		wg.statsTracker.UpdateStatsBatch(samples)
+	if ctx.Err() != nil {
+		return false
 	}
+	wg.statsTracker.UpdateStatsBatch(samples)
+	return only == nil || len(samples)+idle == len(only)
 }
 
 func (wg *WireGuard) logStatsDeviceReadError(err error) {

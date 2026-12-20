@@ -8,7 +8,6 @@ import (
 
 	"github.com/pasarguard/node/common"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/status"
 )
 
 // Bound both buffering and the wait for a slow sender. Only the receiver
@@ -36,10 +35,12 @@ func syncUserBatches(stream grpc.ClientStreamingServer[common.User, common.Empty
 	}()
 
 	const limit = 1024
+	var firstErr error
 	var batch []*common.User
 	var timeout <-chan time.Time
 	for {
 		var recvErr error
+		var missingEmail bool
 		select {
 		case item := <-incoming:
 			recvErr = item.err
@@ -47,7 +48,7 @@ func syncUserBatches(stream grpc.ClientStreamingServer[common.User, common.Empty
 				break
 			}
 			if item.user.GetEmail() == "" {
-				recvErr = errors.New("email is required")
+				missingEmail = true
 				break
 			}
 			if len(batch) == 0 {
@@ -61,13 +62,21 @@ func syncUserBatches(stream grpc.ClientStreamingServer[common.User, common.Empty
 		}
 		if len(batch) > 0 {
 			if err := apply(stream.Context(), batch); err != nil {
-				return status.Errorf(syncErrorCode(err), "failed to update user: %v", err)
+				if fatal := recordSyncError(stream.Context(), &firstErr, err); fatal != nil {
+					return fatal
+				}
 			}
 			clear(batch)
 			batch = batch[:0]
 			timeout = nil
 		}
+		if missingEmail && firstErr == nil {
+			firstErr = errors.New("email is required")
+		}
 		if recvErr == io.EOF {
+			if firstErr != nil {
+				return firstErr
+			}
 			return stream.SendAndClose(&common.Empty{})
 		}
 		if recvErr != nil {

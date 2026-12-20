@@ -40,3 +40,18 @@ func (e UserValidationError) Error() string { return string(e) }
 type UserRemovalError string
 
 func (e UserRemovalError) Error() string { return string(e) }
+
+// IsUserSyncError identifies failures confined to one user. A retry-later
+// wrapper or a joined error may also describe an unsafe backend state.
+func IsUserSyncError(err error) bool {
+	for err != nil {
+		switch err.(type) {
+		case *RetryLaterError:
+			return false
+		case UserValidationError, UserRemovalError:
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}

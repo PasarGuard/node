@@ -947,3 +947,47 @@ func TestWireguardReductionCanceledDuringAdd(t *testing.T) {
 		}
 	}
 }
+
+func TestLostWireguardGrantRequiresRemovalBeforeRotation(t *testing.T) {
+	for _, rotate := range []bool{false, true} {
+		x, s := newWireguardXray(t)
+		if rotate {
+			x.config.syncUsers([]*common.User{wireguardUser("alice", wireguardKey(1), "")})
+		}
+		s.addErr = status.Error(codes.Unavailable, "reply lost")
+		s.rejectNextAdd()
+		if err := x.SyncUser(t.Context(), wireguardUser("alice", wireguardKey(2), "")); err == nil {
+			t.Fatal("expected lost reply")
+		}
+		s.takeOrdered()
+		clone, err := x.config.Clone()
+		if err != nil {
+			t.Fatal(err)
+		}
+		x.setConfig(clone)
+		if err := x.SyncUser(t.Context(), wireguardUser("alice", wireguardKey(3), "")); err != nil {
+			t.Fatal(err)
+		}
+		assertOrdered(t, s.takeOrdered(), "wg:remove", "wg:add")
+	}
+}
+
+func TestLostRevocationCannotRestoreCachedAccount(t *testing.T) {
+	x, s := newRecordingXray(t)
+	x.config.InboundConfigs = x.config.InboundConfigs[:1]
+	user := recordingUser("alice", "vless")
+	x.config.syncUsers([]*common.User{user})
+	s.removeErr = status.Error(codes.Unavailable, "reply lost")
+	s.rejectNextRemove()
+	if err := x.SyncUser(t.Context(), recordingUser("alice")); err == nil {
+		t.Fatal("expected unconfirmed removal")
+	}
+	s.takeOrdered()
+	if _, ok := cachedClient(x, "vless", "alice"); ok {
+		t.Error("restart would restore an unconfirmed revocation")
+	}
+	if err := x.SyncUser(t.Context(), user); err != nil {
+		t.Fatal(err)
+	}
+	assertOrdered(t, s.takeOrdered(), "vless:remove", "vless:add")
+}

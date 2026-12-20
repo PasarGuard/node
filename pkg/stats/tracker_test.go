@@ -2,6 +2,7 @@ package stats
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -499,6 +500,67 @@ func TestSetOwnerAfterDeletedEntryCleanup(t *testing.T) {
 		}
 		if len(st.GetUsersStats(t.Context(), false).Stats) != 0 {
 			t.Fatal("traffic counted twice")
+		}
+	}
+}
+
+func TestDelayedResetDistinctOwners(t *testing.T) {
+	const owners = 50000
+	st := New()
+	for i := range owners {
+		email := strconv.Itoa(i)
+		st.SetOwner("k", email)
+		updateSample(st, "k", email, int64(i+1), 0, "")
+	}
+	if len(st.retired) != owners-1 {
+		t.Fatalf("pending balances: %d", len(st.retired))
+	}
+	st.RemoveStats("k")
+	st.CleanupDeletedEntries()
+	for _, reset := range []bool{false, true} {
+		seen := make(map[string]bool, owners)
+		for _, s := range st.GetUsersStats(t.Context(), reset).Stats {
+			if s.Value != 1 || seen[s.Name] {
+				t.Fatalf("incorrect balance: %v", s)
+			}
+			seen[s.Name] = true
+		}
+		if len(seen) != owners {
+			t.Fatalf("reported %d balances", len(seen))
+		}
+	}
+	if st.retired != nil || len(st.stats) != 0 {
+		t.Fatal("reset retained reported balances")
+	}
+}
+
+func TestConcurrentOwnerChangesAndCollection(t *testing.T) {
+	st := New()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 10000 {
+			email := []string{"alice", "bob"}[i%2]
+			st.SetOwner("k", email)
+			updateSample(st, "k", email, int64(i+1), 0, "")
+		}
+	}()
+	totals := map[string]int64{}
+	collect := func() {
+		for _, s := range st.GetUsersStats(t.Context(), true).Stats {
+			totals[s.Name] += s.Value
+		}
+	}
+	for {
+		select {
+		case <-done:
+			collect()
+			if totals["alice"] != 5000 || totals["bob"] != 5000 {
+				t.Fatalf("totals %v", totals)
+			}
+			return
+		default:
+			collect()
 		}
 	}
 }

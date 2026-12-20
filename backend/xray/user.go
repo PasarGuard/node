@@ -272,6 +272,11 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 			absent, confirmed := x.handler.InboundUserAbsent(ctx, inbound.Tag, email)
 			if !absent {
 				if next == nil || confirmed || !rpcOutcomeUncertain(err) {
+					if !confirmed && rpcOutcomeUncertain(err) {
+						// A lost revocation must not survive a restart or
+						// suppress a later request to restore this account.
+						inbound.excludeRevokedUser(email)
+					}
 					return backend.UserRemovalError(failure.Error())
 				}
 				// A lost reply and failed lookup can leave the slot empty.
@@ -288,7 +293,11 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 		// A successful removal is committed even if the replacement
 		// fails. Never reauthorize a revoked key. In-place WireGuard
 		// updates have no removal, so keep the previous peer on failure.
-		if remove {
+		if inbound.Protocol == Wireguard && (remove || previous == nil) && rpcOutcomeUncertain(err) {
+			// A new key may already be live. Keep a removal marker even
+			// when there was no previous account to exclude from restart.
+			inbound.excludeRevokedUser(email)
+		} else if remove {
 			inbound.removeUser(email)
 		} else if previous != nil && rpcOutcomeUncertain(err) {
 			inbound.markUncertain(previous)
@@ -385,9 +394,12 @@ func (inbound *Inbound) excludeRevokedUser(email string) {
 	// WireGuard adds are keyed by public key. Remember to remove by email
 	// before a future grant so a still-live old key cannot survive rotation.
 	inbound.mu.Lock()
-	if inbound.Protocol == Wireguard && inbound.clients[email] != nil {
+	if inbound.Protocol == Wireguard {
+		if inbound.clients == nil {
+			inbound.clients = make(map[string]api.Account)
+		}
 		inbound.clients[email] = nil
-	} else if inbound.Protocol != Wireguard {
+	} else {
 		delete(inbound.clients, email)
 	}
 	inbound.mu.Unlock()

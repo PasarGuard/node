@@ -1,0 +1,249 @@
+package wireguard
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/pasarguard/node/backend"
+	"github.com/pasarguard/node/common"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+)
+
+func batchFixture(t *testing.T) (*WireGuard, *counterKernel, string, string) {
+	t.Helper()
+	k := newCounterKernel()
+	wg := newCounterTestWG(t, k)
+	a, b := mustGeneratePublicKey(t), mustGeneratePublicKey(t)
+	if err := wg.UpdateUsers(t.Context(), []*common.User{counterTestUser("alice", a, "10.74.0.2/32"), counterTestUser("bob", b, "10.74.0.3/32")}); err != nil {
+		t.Fatal(err)
+	}
+	return wg, k, a, b
+}
+
+func TestBatchSamplesAtDestruction(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		wg, k, _, bob := batchFixture(t)
+		k.move(t, bob, 42)
+		wg.updateConnectedPeers(t.Context())
+		reads := 0
+		wg.manager.client = &fakeWGClient{deviceFn: func(s string) (*wgtypes.Device, error) {
+			reads++
+			if fail && reads == 1 {
+				return nil, errors.New("temporary read failure")
+			}
+			return k.Device(s)
+		}, configureDeviceFn: func(s string, c wgtypes.Config) error {
+			err := k.ConfigureDevice(s, c)
+			if c.Peers[0].Remove && c.Peers[0].PublicKey.String() != bob {
+				k.move(t, bob, 5)
+			}
+			return err
+		}}
+		// Reusing Alice forces an ordered commit before Bob's removal.
+		err := wg.SyncUserBatch(t.Context(), []*common.User{{Email: "alice"}, {Email: "alice"}, {Email: "bob"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := wg.statsTracker.GetUsersStats(t.Context(), true).Stats
+		if len(got) != 2 || reads < 2 {
+			t.Fatalf("reads=%d stats=%v", reads, got)
+		}
+		for _, s := range got {
+			if s.Name != "bob" || s.Value != 47 {
+				t.Fatalf("wrong balance: %v", s)
+			}
+		}
+		if len(wg.statsTracker.GetUsersStats(t.Context(), true).Stats) != 0 {
+			t.Fatal("duplicate traffic")
+		}
+	}
+}
+
+func TestBatchDeferredGrantDrainsRevocations(t *testing.T) {
+	for _, rotation := range []bool{false, true} {
+		wg, k, a, _ := batchFixture(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		users := []*common.User{counterTestUser("new", mustGeneratePublicKey(t), "10.74.0.4/32")}
+		if rotation {
+			users = append(users, counterTestUser("alice", mustGeneratePublicKey(t), "10.74.0.2/32"))
+		} else {
+			users = append(users, &common.User{Email: "alice"})
+		}
+		users = append(users, &common.User{Email: "bob"}, counterTestUser("later", mustGeneratePublicKey(t), "10.74.0.5/32"))
+		if err := wg.SyncUserBatch(ctx, users); err != context.Canceled {
+			t.Fatal(err)
+		}
+		want := 0
+		if rotation {
+			want = 1
+			if p := wg.peerStore.GetByEmail("alice"); p == nil || p.PublicKey.String() != a {
+				t.Fatal("rotation changed alice")
+			}
+			if k.peers[wg.peerStore.GetByEmail("alice").PublicKey] == nil {
+				t.Fatal("original key missing")
+			}
+		}
+		if len(k.peers) != want || wg.peerStore.GetByEmail("bob") != nil {
+			t.Fatal("revocation skipped or grant applied")
+		}
+	}
+}
+
+func TestBatchDeadlineDuringSampling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wg, k, a, _ := batchFixture(t)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		wg.manager.client = &fakeWGClient{deviceFn: func(s string) (*wgtypes.Device, error) { <-ctx.Done(); return k.Device(s) }, configureDeviceFn: k.ConfigureDevice}
+		err := wg.SyncUserBatch(ctx, []*common.User{counterTestUser("alice", mustGeneratePublicKey(t), "10.74.0.2/32"), {Email: "bob"}})
+		if err != context.DeadlineExceeded || len(k.peers) != 1 || wg.peerStore.GetByEmail("alice").PublicKey.String() != a {
+			t.Fatalf("err=%v peers=%v", err, k.peers)
+		}
+	})
+}
+
+func TestBatchFailureScope(t *testing.T) {
+	for _, failure := range []error{nil, backend.UserRemovalError("rejected"), backend.RetryLater(errors.New("down")), errors.New("unsafe")} {
+		wg, k, a, _ := batchFixture(t)
+		first := counterTestUser("other", a, "10.74.0.8/32")
+		if failure != nil {
+			first = &common.User{Email: "alice"}
+			wg.manager.client = &fakeWGClient{deviceFn: k.Device, configureDeviceFn: func(s string, c wgtypes.Config) error {
+				if c.Peers[0].PublicKey.String() == a {
+					return failure
+				}
+				return k.ConfigureDevice(s, c)
+			}}
+		}
+		err := wg.SyncUserBatch(t.Context(), []*common.User{first, {Email: "bob"}})
+		var validation backend.UserValidationError
+		if failure == nil && !errors.As(err, &validation) || failure != nil && !errors.Is(err, failure) {
+			t.Fatalf("failure=%v err=%v", failure, err)
+		}
+		_, recoverable := failure.(backend.UserRemovalError)
+		if (wg.peerStore.GetByEmail("bob") == nil) != (failure == nil || recoverable) {
+			t.Fatalf("wrong failure scope for %v", err)
+		}
+	}
+}
+
+func TestPeerStoreKeySwap(t *testing.T) {
+	wg, _, a, b := batchFixture(t)
+	if err := wg.UpdateUsers(t.Context(), []*common.User{counterTestUser("alice", b, "10.74.0.3/32"), counterTestUser("bob", a, "10.74.0.2/32")}); err != nil {
+		t.Fatal(err)
+	}
+	for email, key := range map[string]string{"alice": b, "bob": a} {
+		if p := wg.peerStore.GetByEmail(email); p == nil || p.PublicKey.String() != key || wg.peerStore.GetByKey(key).Email != email {
+			t.Errorf("inconsistent ownership for %s", email)
+		}
+	}
+}
+
+func TestBatchIncompleteReadRetries(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		wg, k, a, b := batchFixture(t)
+		k.move(t, a, 11)
+		k.move(t, b, 17)
+		reads := 0
+		wg.manager.client = &fakeWGClient{configureDeviceFn: k.ConfigureDevice, deviceFn: func(name string) (*wgtypes.Device, error) {
+			reads++
+			if reads == 1 && fail {
+				return nil, errors.New("read failed")
+			}
+			d, err := k.Device(name)
+			if reads == 1 {
+				d.Peers = d.Peers[:1]
+			}
+			return d, err
+		}}
+		if err := wg.SyncUserBatch(t.Context(), []*common.User{{Email: "alice"}, {Email: "bob"}}); err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]int64{}
+		for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {
+			if s.Type == "uplink" {
+				got[s.Name] += s.Value
+			}
+		}
+		if reads < 2 || got["alice"] != 11 || got["bob"] != 17 {
+			t.Fatalf("reads=%d traffic=%v", reads, got)
+		}
+	}
+}
+
+func TestTransferRetriesLostFinalRead(t *testing.T) {
+	wg, k, key, _ := batchFixture(t)
+	k.move(t, key, 42)
+	failed := false
+	wg.manager.client = &fakeWGClient{configureDeviceFn: k.ConfigureDevice, deviceFn: func(name string) (*wgtypes.Device, error) {
+		if !failed {
+			failed = true
+			return nil, errors.New("temporary read failure")
+		}
+		return k.Device(name)
+	}}
+	if err := wg.UpdateUsers(t.Context(), []*common.User{{Email: "alice"}, counterTestUser("carol", key, "10.74.0.2/32")}); err != nil {
+		t.Fatal(err)
+	}
+	k.move(t, key, 5)
+	wg.updateConnectedPeers(t.Context())
+	got := map[string]int64{}
+	for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {
+		if s.Type == "uplink" {
+			got[s.Name] += s.Value
+		}
+	}
+	if got["alice"] != 42 || got["carol"] != 5 {
+		t.Fatalf("traffic after transfer: %v", got)
+	}
+}
+
+func TestTransferWithoutBaselineSeparatesCounters(t *testing.T) {
+	wg, k, key, _ := batchFixture(t)
+	k.move(t, key, 40)
+	wg.updateConnectedPeers(t.Context())
+	k.move(t, key, 2)
+	wg.manager.client = &fakeWGClient{configureDeviceFn: k.ConfigureDevice, deviceFn: func(string) (*wgtypes.Device, error) {
+		return nil, errors.New("device unavailable")
+	}}
+	if err := wg.UpdateUsers(t.Context(), []*common.User{{Email: "alice"}, counterTestUser("carol", key, "10.74.0.2/32")}); err != nil {
+		t.Fatal(err)
+	}
+	wg.manager.client = k
+	k.move(t, key, 5)
+	wg.updateConnectedPeers(t.Context())
+	got := map[string]int64{}
+	for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {
+		if s.Type == "uplink" {
+			got[s.Name] += s.Value
+		}
+	}
+	// Only the two bytes since the last successful read are unrecoverable.
+	if got["alice"] != 40 || got["carol"] != 5 {
+		t.Fatalf("traffic after transfer: %v", got)
+	}
+}
+
+func TestBatchCancellationStillNarrowsPolicy(t *testing.T) {
+	wg, _, a, _ := batchFixture(t)
+	if err := wg.SyncUser(t.Context(), counterTestUser("alice", a, "10.74.0.0/25")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := wg.SyncUserBatch(ctx, []*common.User{
+		counterTestUser("new", mustGeneratePublicKey(t), "10.74.0.4/32"),
+		counterTestUser("alice", a, "10.74.0.2/32"),
+		{Email: "bob"},
+	})
+	if err != context.Canceled || wg.peerStore.GetByEmail("new") != nil || wg.peerStore.GetByEmail("bob") != nil {
+		t.Fatalf("err=%v peers=%v", err, wg.peerStore.GetAll())
+	}
+	if p := wg.peerStore.GetByEmail("alice"); p == nil || len(p.AllowedIPs) != 1 || p.AllowedIPs[0].String() != "10.74.0.2/32" {
+		t.Fatalf("policy not narrowed: %+v", p)
+	}
+}

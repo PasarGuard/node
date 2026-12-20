@@ -545,11 +545,21 @@ func TestStreamBatchSharesRemovalAndRotationSample(t *testing.T) {
 			updates = append(updates, counterTestUser(email, mustGeneratePublicKey(t), ip))
 		}
 	}
+	writes := 0
+	wg.manager.client = &fakeWGClient{deviceFn: k.Device, configureDeviceFn: func(name string, cfg wgtypes.Config) error {
+		writes++
+		if len(cfg.Peers) > 32 || k.reads != writes {
+			t.Fatalf("configs=%d reads=%d writes=%d", len(cfg.Peers), k.reads, writes)
+		}
+		return k.ConfigureDevice(name, cfg)
+	}}
 	if err := wg.SyncUserBatch(t.Context(), updates); err != nil {
 		t.Fatal(err)
 	}
-	if k.reads != 1 {
-		t.Fatalf("got %d device reads, want 1", k.reads)
+	// 16 removals + 16 two-config rotations exceed wgctrl's 32-config
+	// single-message limit. Each kernel update needs a fresh snapshot.
+	if k.reads != 2 || writes != 2 {
+		t.Fatalf("got %d device reads and %d writes, want 2 each", k.reads, writes)
 	}
 	got := map[string]int64{}
 	for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {

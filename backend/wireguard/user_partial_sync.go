@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
@@ -22,56 +23,110 @@ func (wg *WireGuard) buildExistingPeersSubsetForTouched(touchedEmails map[string
 	return result
 }
 
-func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*common.User) error {
-	return wg.reconcilePartial(ctx, users, func(keys map[wgtypes.Key]struct{}) {
-		wg.samplePeersLocked(context.WithoutCancel(ctx), true, keys)
-	})
-}
-
-// Copy only the keys, avoiding a clone of each peer's AllowedIPs.
-func (ps *PeerStore) keysForUsers(users []*common.User) map[wgtypes.Key]struct{} {
-	sampled := make(map[wgtypes.Key]struct{}, len(users))
-	ps.mu.RLock()
-	for _, pending := range users {
-		key := ps.emailToKey[pending.GetEmail()]
-		if peer := ps.peers[key]; peer != nil {
-			sampled[peer.PublicKey] = struct{}{}
-		}
-	}
-	ps.mu.RUnlock()
-	return sampled
-}
-
-// SyncUserBatch preserves stream order and per-user validation. Share the
-// first destructive update's counter read across the remaining users while
-// syncMu keeps other syncs and periodic sampling out of the batch.
+// SyncUserBatch keeps stream order. Only independent removals and rotations
+// share a counter snapshot, and only when sent in the same ConfigureDevice.
+// syncMu serializes user-space changes, but the kernel can still count bytes
+// between GetDevice and ConfigureDevice. There is no atomic read-and-remove.
 func (wg *WireGuard) SyncUserBatch(ctx context.Context, users []*common.User) error {
 	wg.syncMu.Lock()
 	defer wg.syncMu.Unlock()
 
-	var sampled map[wgtypes.Key]struct{}
-	for i := range users {
-		err := wg.reconcilePartial(ctx, users[i:i+1], func(keys map[wgtypes.Key]struct{}) {
-			if sampled == nil {
-				sampled = wg.peerStore.keysForUsers(users[i:])
-				wg.samplePeersLocked(context.WithoutCancel(ctx), true, sampled)
+	var firstErr error
+	for len(users) > 0 {
+		n, err := wg.applyDestructiveRun(ctx, users)
+		if n == 0 {
+			n = 1
+			if users[0].GetEmail() == "" {
+				err = backend.UserValidationError("email is required")
+			} else {
+				err = wg.syncUsersPartialReconcile(ctx, users[:1])
 			}
-			for key := range keys {
-				if _, ok := sampled[key]; !ok {
-					// A repeated email may revoke a key created in this batch.
-					wg.samplePeersLocked(context.WithoutCancel(ctx), true, keys)
-				}
-				delete(sampled, key)
-			}
-		})
-		if err != nil {
-			return err
 		}
+		if err != nil {
+			if err != ctx.Err() && !backend.IsUserSyncError(err) {
+				return err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+		users = users[n:]
 	}
-	return nil
+	return firstErr
 }
 
-func (wg *WireGuard) reconcilePartial(ctx context.Context, users []*common.User, beforeRemoval func(map[wgtypes.Key]struct{})) error {
+// Return zero to reconcile the next user individually. Stop at any dependency
+// on an earlier change, including a key that is about to become available.
+func (wg *WireGuard) applyDestructiveRun(ctx context.Context, users []*common.User) (int, error) {
+	// Above either limit the pinned wgctrl internal/wglinux.buildBatches
+	// issues separate netlink requests for each peer. Sample again instead.
+	const maxConfigs, maxIPs = 32, 256
+	if len(users) < 2 {
+		return 0, nil
+	}
+	var diff SyncDiff
+	keys := make(map[wgtypes.Key]struct{})
+	added := make(map[wgtypes.Key]struct{})
+	ips := 0
+run:
+	for _, user := range users {
+		if len(diff.PeerConfigs) == maxConfigs {
+			break
+		}
+		oldKey, current, ok := wg.peerStore.keyForEmail(user.GetEmail())
+		if !ok {
+			break
+		}
+		if _, seen := keys[current]; seen {
+			break
+		}
+		peer := user.GetProxies().GetWireguard()
+		if peer.GetPublicKey() != "" && len(peer.GetPeerIps()) > 0 && shouldIncludeUserInInterface(user, wg.config.InterfaceName) {
+			if peer.GetPublicKey() == oldKey || len(diff.PeerConfigs)+2 > maxConfigs || ctx.Err() != nil {
+				break
+			}
+			desired, err := wg.collectDesiredPeers([]*common.User{user})
+			if err != nil || len(desired) != 1 {
+				break
+			}
+			for key, next := range desired {
+				if _, owned := wg.peerStore.emailForKey(key); owned {
+					break run
+				}
+				ips += len(next.AllowedIPNets)
+				if _, seen := added[next.ParsedKey]; seen || ips > maxIPs {
+					break run
+				}
+				added[next.ParsedKey] = struct{}{}
+				psk, _ := wg.config.GetPreSharedKey()
+				diff.PeerConfigs = append(diff.PeerConfigs, buildAddConfig(next.ParsedKey, next.AllowedIPNets, psk))
+				diff.UpsertPeers = append(diff.UpsertPeers, &PeerInfo{Email: next.Email, PublicKey: next.ParsedKey, AllowedIPs: next.AllowedIPNets})
+			}
+		}
+		keys[current] = struct{}{}
+		diff.RemoveKeys = append(diff.RemoveKeys, oldKey)
+		diff.PeerConfigs = append(diff.PeerConfigs, buildRemoveConfig(current))
+	}
+	if len(keys) < 2 {
+		return 0, nil
+	}
+	sampleCtx := ctx
+	if len(diff.UpsertPeers) == 0 {
+		sampleCtx = context.WithoutCancel(ctx)
+	}
+	if !wg.samplePeersLocked(sampleCtx, true, keys) || sampleCtx.Err() != nil {
+		return 0, nil
+	}
+	err := wg.applyPartialDiff(&diff)
+	// A user-scoped rejection does not identify which removal failed.
+	// Retry individually with fresh counters. Unknown failures are fatal.
+	if backend.IsUserSyncError(err) {
+		return 0, nil
+	}
+	return len(keys), err
+}
+
+func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*common.User) error {
 	normalizedUsers := normalizeUsers(users)
 	// Every user in the request is touched, including ones normalizeUsers drops (empty
 	// peer_ips or no WireGuard credentials): the panel sends those when a user loses
@@ -98,7 +153,7 @@ func (wg *WireGuard) reconcilePartial(ctx context.Context, users []*common.User,
 		}
 		transferred = true
 		if _, touched := touchedEmails[currentOwner]; !touched {
-			return fmt.Errorf("wireguard public key %s is already assigned to user %s", key, currentOwner)
+			return backend.UserValidationError(fmt.Sprintf("wireguard public key %s is already assigned to user %s", key, currentOwner))
 		}
 	}
 
@@ -109,6 +164,7 @@ func (wg *WireGuard) reconcilePartial(ctx context.Context, users []*common.User,
 
 	// Removing a peer destroys its counters. A transfer changes who
 	// should receive the next delta even when the kernel config is unchanged.
+	sampled := true
 	if len(diff.RemoveKeys) > 0 || transferred {
 		only := make(map[wgtypes.Key]struct{}, len(diff.RemoveKeys))
 		for key, peer := range existingSubset {
@@ -116,7 +172,11 @@ func (wg *WireGuard) reconcilePartial(ctx context.Context, users []*common.User,
 				only[peer.PublicKey] = struct{}{}
 			}
 		}
-		beforeRemoval(only)
+		sampleCtx := context.WithoutCancel(ctx)
+		sampled = wg.samplePeersLocked(sampleCtx, true, only)
+		if !sampled && transferred {
+			sampled = wg.samplePeersLocked(sampleCtx, true, only)
+		}
 	}
 	// On cancellation retain revocations, same-key reductions and transfers.
 	// Filter both sides of skipped grants so a rotation cannot become a deletion.
@@ -130,6 +190,41 @@ func (wg *WireGuard) reconcilePartial(ctx context.Context, users []*common.User,
 			}
 		}
 	}
+	if transferred && !sampled {
+		// With no reliable baseline a handover would charge the old owner's
+		// counters to the new one. Commit the revocations separately so the
+		// tracker records the reset even if a subsequent grant fails.
+		var revoke SyncDiff
+		for key, peer := range existingSubset {
+			if next := desiredPeers[key]; next != nil && peer.Email != next.Email {
+				revoke.RemoveKeys = append(revoke.RemoveKeys, key)
+				revoke.PeerConfigs = append(revoke.PeerConfigs, buildRemoveConfig(peer.PublicKey))
+				delete(existingSubset, key)
+			}
+		}
+		if len(revoke.RemoveKeys) > 0 {
+			wg.emitWarningLogf("no final counters for handover, resetting %d peers", len(revoke.RemoveKeys))
+			if err := wg.applyPartialDiff(&revoke); err != nil {
+				return err
+			}
+			// A re-created peer is now a grant. Recheck cancellation after
+			// the removal, including dependencies on a deferred rotation.
+			if ctx.Err() != nil && filterDeferredPeers(existingSubset, desiredPeers, touchedEmails) {
+				syncErr = ctx.Err()
+			}
+			diff, err = wg.buildSyncDiff(existingSubset, desiredPeers)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if err := wg.applyPartialDiff(diff); err != nil {
+		return err
+	}
+	return syncErr
+}
+
+func (wg *WireGuard) applyPartialDiff(diff *SyncDiff) error {
 	if len(diff.PeerConfigs) > 0 {
 		wg.mu.RLock()
 		if err := wg.ensureRunningWithManagerLocked(); err != nil {
@@ -154,7 +249,7 @@ func (wg *WireGuard) reconcilePartial(ctx context.Context, users []*common.User,
 		wg.statsTracker.RemoveStats(key)
 	}
 
-	return syncErr
+	return nil
 }
 
 // filterDeferredPeers leaves skipped peers untouched by the rebuilt diff.
