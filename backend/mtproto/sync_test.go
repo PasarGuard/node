@@ -62,8 +62,8 @@ type fakeTelemtAPI struct {
 	appliedConfig    string // the config file content runtime was published from
 	pendingConfig    string // a changed config file waiting to be published
 	pendingPolls     int
-	// rejectedConfig is the last changed config file rejectReload kept out.
-	rejectedConfig string
+	// Keep the first rejection even if a late poll sees the rollback.
+	firstRejectedConfig string
 
 	// loadError makes every users route fail like telemt when it cannot
 	// read or parse the config file: 500 with this message.
@@ -187,7 +187,9 @@ func (f *fakeTelemtAPI) watchConfigLocked() {
 		return
 	}
 	if f.rejectReload {
-		f.rejectedConfig = content
+		if f.firstRejectedConfig == "" {
+			f.firstRejectedConfig = content
+		}
 		return
 	}
 	if content != f.pendingConfig {
@@ -750,8 +752,15 @@ func TestRejectedHotReloadRestoresPreviousUsers(t *testing.T) {
 	if users["u1"] != testSecret || users["u2"] != "" {
 		t.Errorf("config after a rejected reload is not the previous user set:\n%s", config)
 	}
+	// A poll still in flight at the timeout can see the restored file.
 	var rejected string
-	api.set(func(f *fakeTelemtAPI) { rejected = f.rejectedConfig })
+	api.set(func(f *fakeTelemtAPI) {
+		f.watchConfigLocked()
+		rejected = f.firstRejectedConfig
+	})
+	if users := parseConfigUsers(rejected); len(users) != 2 || users["u2"] != otherSecret {
+		t.Errorf("rejected config should contain only u2 and the marker")
+	}
 	rejectedMarkers, restoredMarkers := configMarkers(rejected), configMarkers(config)
 	if len(rejectedMarkers) != 1 || len(restoredMarkers) != 1 || rejectedMarkers[0] == restoredMarkers[0] {
 		t.Errorf("markers: rejected %q, restored %q; want one each and a new one for the restore", rejectedMarkers, restoredMarkers)
