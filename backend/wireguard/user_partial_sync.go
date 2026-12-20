@@ -73,14 +73,32 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	// Filter both sides of skipped grants so a rotation cannot become a deletion.
 	var syncErr error
 	if ctx.Err() != nil {
+		var incoming map[string]string
+		if transferred {
+			incoming = make(map[string]string)
+			for key, next := range desiredPeers {
+				if current := existingSubset[key]; current != nil && current.Email != next.Email {
+					incoming[next.Email] = key
+				}
+			}
+		}
 		for key, next := range desiredPeers {
 			if current := existingSubset[key]; current != nil && allowedIPsCovered(current, next) {
 				continue
 			}
 			syncErr = ctx.Err()
-			delete(desiredPeers, key)
-			delete(existingSubset, key)
-			delete(touchedEmails, next.Email)
+			// A deferred key stays with its owner. Defer any transfer into
+			// that owner's slot too, following the chain until it ends or cycles.
+			for desiredPeers[key] != nil {
+				delete(touchedEmails, desiredPeers[key].Email)
+				delete(desiredPeers, key)
+				current := existingSubset[key]
+				delete(existingSubset, key)
+				if current == nil {
+					break
+				}
+				key = incoming[current.Email]
+			}
 		}
 		if syncErr != nil {
 			for key, current := range existingSubset {

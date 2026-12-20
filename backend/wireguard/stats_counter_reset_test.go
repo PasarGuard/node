@@ -437,3 +437,39 @@ func TestCanceledSameKeyUpdates(t *testing.T) {
 		}
 	}
 }
+
+func TestCanceledCoupledTransfersKeepBothOwners(t *testing.T) {
+	k := newCounterKernel()
+	wg := newCounterTestWG(t, k)
+	a, b := mustGeneratePublicKey(t), mustGeneratePublicKey(t)
+	alice := counterTestUser("alice", a, "10.74.0.2/32")
+	bob := counterTestUser("bob", b, "10.74.0.3/32")
+	if err := wg.UpdateUsers(t.Context(), []*common.User{alice, bob}); err != nil {
+		t.Fatal(err)
+	}
+	k.move(t, a, 11)
+	k.move(t, b, 22)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	nextAlice := counterTestUser("alice", b, "10.74.0.3/32")
+	nextAlice.Proxies.Wireguard.PeerIps = append(nextAlice.Proxies.Wireguard.PeerIps, "10.74.0.4/32")
+	nextBob := counterTestUser("bob", a, "10.74.0.2/32")
+	if err := wg.UpdateUsers(ctx, []*common.User{nextAlice, nextBob}); err != context.Canceled {
+		t.Fatalf("expected deferred transfers, got %v", err)
+	}
+	for key, email := range map[string]string{a: "alice", b: "bob"} {
+		if peer := wg.peerStore.GetByEmail(email); peer == nil || peer.PublicKey.String() != key {
+			t.Fatalf("lost mapping for %s", email)
+		}
+		if got := wg.statsTracker.GetStatsEntries([]string{key})[key]; got == nil || got.Email != email {
+			t.Fatalf("wrong accounting owner for %s", email)
+		}
+	}
+	if err := wg.UpdateUsers(t.Context(), []*common.User{{Email: "alice"}, {Email: "bob"}}); err != nil {
+		t.Fatal(err)
+	}
+	device, _ := k.Device("")
+	if len(device.Peers) != 0 {
+		t.Fatal("targeted removal left orphaned peers")
+	}
+}
