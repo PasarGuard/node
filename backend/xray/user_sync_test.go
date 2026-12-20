@@ -704,6 +704,11 @@ func TestCanceledWireguardReduction(t *testing.T) {
 		key := wireguardKey(1)
 		old := wireguardUser("alice", key, "", "10.0.0.0/24")
 		x.config.syncUsers([]*common.User{old})
+		message, msgErr := wg.clients["alice"].Message()
+		if msgErr != nil {
+			t.Fatal(msgErr)
+		}
+		s.lookup = &command.GetInboundUserResponse{Users: []*protocol.User{{Email: "alice", Account: message}}}
 		next := wireguardUser("alice", key, "", "10.0.0.2/32")
 		ctx, cancel := context.WithCancel(t.Context())
 		s.cancelOnRemove = cancel
@@ -827,4 +832,58 @@ func TestCanceledCleanupCannotWidenUncertainPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertOrdered(t, s.takeOrdered(), "wg:remove")
+}
+
+func TestCanceledWireguardReductionAfterKeyTransfer(t *testing.T) {
+	x, s := newWireguardXray(t)
+	key := wireguardKey(1)
+	for _, user := range []*common.User{
+		wireguardUser("alice", key, "", "10.0.0.0/24"),
+		wireguardUser("bob", key, "", "10.0.0.2/32"),
+	} {
+		if err := x.SyncUser(t.Context(), user); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertOrdered(t, s.takeOrdered(), "wg:add", "wg:add")
+	// The core now holds the key under Bob, so Alice's lookup is empty.
+	s.lookup = &command.GetInboundUserResponse{Users: []*protocol.User{nil}}
+	next, err := api.NewWireguardAccount(wireguardUser("alice", key, "", "10.0.0.0/25"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var deadline time.Time
+	if err := x.applyChange(ctx, x.config.InboundConfigs[0], "alice", next, &deadline); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected deferred update, got %v", err)
+	}
+	assertOrdered(t, s.takeOrdered(), "wg:lookup:alice")
+}
+
+func TestCanceledWireguardPSKRotation(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		x, s := newWireguardXray(t)
+		wg := x.config.InboundConfigs[0]
+		x.config.InboundConfigs = []*Inbound{{Protocol: Vless, Tag: "vless"}, wg}
+		key := wireguardKey(1)
+		x.config.syncUsers([]*common.User{wireguardUser("alice", key, wireguardKey(2))})
+		next := wireguardUser("alice", key, wireguardKey(3))
+		ctx, cancel := context.WithCancel(t.Context())
+		s.cancelOnRemove = cancel
+		var err error
+		if batch {
+			err = x.UpdateUsers(ctx, []*common.User{next})
+		} else {
+			err = x.SyncUser(ctx, next)
+		}
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation, got %v", err)
+		}
+		ops := s.take()
+		if !slices.Contains(ops, "wg:remove") || slices.Contains(ops, "wg:add") || wg.clients["alice"] != nil {
+			t.Fatalf("batch=%v: expected removal only and no restart entry, got %v", batch, ops)
+		}
+	}
 }

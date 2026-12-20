@@ -304,13 +304,8 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 
 // A canceled request may narrow a peer's policy, but cannot grant a new
 // address or change credentials. Compare networks, including subnet changes.
-func (i *Inbound) narrowsPeer(next *api.WireguardAccount) bool {
-	i.mu.RLock()
-	// An uncertain update may already have narrowed the live policy.
-	// Only a confirmed account can authorize a detached add.
-	old, _ := i.clients[next.GetEmail()].(*api.WireguardAccount)
-	i.mu.RUnlock()
-	if old == nil || old.PublicKey != next.PublicKey || old.PreSharedKey != next.PreSharedKey {
+func narrowsPeer(old, next *api.WireguardAccount) bool {
+	if old == nil || !strings.EqualFold(old.PublicKey, next.PublicKey) || !strings.EqualFold(old.PreSharedKey, next.PreSharedKey) {
 		return false
 	}
 	for _, cidr := range next.AllowedIPs {
@@ -335,18 +330,26 @@ func (x *Xray) applyChange(ctx context.Context, inbound *Inbound, email string, 
 		}
 	}
 	if next != nil {
+		inbound.mu.RLock()
+		current := inbound.clients[email]
+		inbound.mu.RUnlock()
+		if current == nil {
+			return ctx.Err()
+		}
 		if peer, ok := next.(*api.WireguardAccount); ok {
-			if !inbound.narrowsPeer(peer) {
+			old, _ := committedAccount(current).(*api.WireguardAccount)
+			_, uncertain := current.(uncertainPeer)
+			switch {
+			case old == nil || old.PublicKey != peer.PublicKey:
+				return ctx.Err()
+			case old.PreSharedKey != "" && peer.PreSharedKey != "" && !strings.EqualFold(old.PreSharedKey, peer.PreSharedKey):
+				// Revoke the old PSK without installing the replacement.
+				next = nil
+			case uncertain || !narrowsPeer(old, peer):
 				return ctx.Err()
 			}
 		} else {
 			// A rotation still revokes the old credential. Skip fresh grants.
-			inbound.mu.RLock()
-			current := inbound.clients[email]
-			inbound.mu.RUnlock()
-			if current == nil {
-				return ctx.Err()
-			}
 			next = nil
 		}
 	}
@@ -356,8 +359,13 @@ func (x *Xray) applyChange(ctx context.Context, inbound *Inbound, email string, 
 	if remaining := time.Until(*deadline); remaining > 0 {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(remaining, time.Second))
 		defer cancel()
-		if err := x.applyUser(cleanup, inbound, email, next); err == nil {
-			return nil
+		// Xray replaces AllowedIPs by public key. Another email may have
+		// taken over the key since this email's last confirmed update.
+		peer, add := next.(*api.WireguardAccount)
+		if !add || narrowsPeer(x.handler.LiveWireguardPeer(cleanup, inbound.Tag, email), peer) {
+			if err := x.applyUser(cleanup, inbound, email, next); err == nil {
+				return nil
+			}
 		}
 	}
 	inbound.excludeRevokedUser(email)
