@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -301,13 +302,40 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 	return nil
 }
 
-// revoke shares a bounded cleanup window across the request under syncMu.
-// Limit individual calls so a stalled removal cannot consume the entire window.
-func (x *Xray) revoke(ctx context.Context, inbound *Inbound, email string, deadline *time.Time) error {
+// A canceled request may narrow a peer's policy, but cannot grant a new
+// address or change credentials. Compare networks, including subnet changes.
+func (i *Inbound) narrowsPeer(next *api.WireguardAccount) bool {
+	i.mu.RLock()
+	old, _ := committedAccount(i.clients[next.GetEmail()]).(*api.WireguardAccount)
+	i.mu.RUnlock()
+	if old == nil || old.PublicKey != next.PublicKey || old.PreSharedKey != next.PreSharedKey {
+		return false
+	}
+	for _, cidr := range next.AllowedIPs {
+		prefix, err := netip.ParsePrefix(cidr)
+		if err != nil || !slices.ContainsFunc(old.AllowedIPs, func(previous string) bool {
+			pool, err := netip.ParsePrefix(previous)
+			return err == nil && pool.Bits() <= prefix.Bits() && pool.Contains(prefix.Addr())
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+// Share a bounded cleanup window across removals and policy reductions.
+// Limit individual calls so a stalled RPC cannot consume the entire window.
+func (x *Xray) applyChange(ctx context.Context, inbound *Inbound, email string, next api.Account, deadline *time.Time) error {
 	if ctx.Err() == nil {
-		err := x.applyUser(ctx, inbound, email, nil)
+		err := x.applyUser(ctx, inbound, email, next)
 		if err == nil || ctx.Err() == nil {
 			return err
+		}
+	}
+	if next != nil {
+		peer, ok := next.(*api.WireguardAccount)
+		if !ok || !inbound.narrowsPeer(peer) {
+			return ctx.Err()
 		}
 	}
 	if deadline.IsZero() {
@@ -316,7 +344,7 @@ func (x *Xray) revoke(ctx context.Context, inbound *Inbound, email string, deadl
 	if remaining := time.Until(*deadline); remaining > 0 {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(remaining, time.Second))
 		defer cancel()
-		if err := x.applyUser(cleanup, inbound, email, nil); err == nil || inbound.Protocol == Wireguard {
+		if err := x.applyUser(cleanup, inbound, email, next); err == nil || (next == nil && inbound.Protocol == Wireguard) {
 			return err
 		}
 	}
@@ -370,20 +398,11 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 		}
 
 		account, isActive := isActiveInbound(inbound, userInbounds, proxySetting)
-		if !isActive {
-			if err := x.revoke(ctx, inbound, user.GetEmail(), &deadline); err != nil {
-				removalFailed = true
-				if ctx.Err() == nil {
-					errMessage.WriteString("\n" + err.Error())
-				}
-			}
+		if isActive && inbound.hasAccount(account) {
 			continue
 		}
-		if ctx.Err() != nil || inbound.hasAccount(account) {
-			continue
-		}
-		if err := x.applyUser(ctx, inbound, user.GetEmail(), account); err != nil {
-			if _, ok := err.(backend.UserRemovalError); ok {
+		if err := x.applyChange(ctx, inbound, user.GetEmail(), account, &deadline); err != nil && ctx.Err() == nil {
+			if _, ok := err.(backend.UserRemovalError); !isActive || ok {
 				removalFailed = true
 			} else {
 				grantFailed = true
@@ -489,27 +508,27 @@ func (x *Xray) UpdateUsers(ctx context.Context, users []*common.User) error {
 	for tag, update := range updates {
 		inbound := inboundByTag[tag]
 		for email := range update.removeEmailSet {
-			if err := x.revoke(ctx, inbound, email, &deadline); err != nil && ctx.Err() == nil {
+			if err := x.applyChange(ctx, inbound, email, nil, &deadline); err != nil && ctx.Err() == nil {
+				errMessage.WriteString("\n" + err.Error())
+			}
+		}
+	}
+	for tag, update := range updates {
+		inbound := inboundByTag[tag]
+		if ctx.Err() != nil && inbound.Protocol != Wireguard {
+			continue
+		}
+		for _, err := range update.errors {
+			errMessage.WriteString("\n" + err.Error())
+		}
+		for _, account := range inbound.changedAccounts(update.accounts) {
+			if err := x.applyChange(ctx, inbound, account.GetEmail(), account, &deadline); err != nil && ctx.Err() == nil {
 				errMessage.WriteString("\n" + err.Error())
 			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	for tag, update := range updates {
-		inbound := inboundByTag[tag]
-		for _, err := range update.errors {
-			errMessage.WriteString("\n" + err.Error())
-		}
-		for _, account := range inbound.changedAccounts(update.accounts) {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := x.applyUser(ctx, inbound, account.GetEmail(), account); err != nil {
-				errMessage.WriteString("\n" + err.Error())
-			}
-		}
 	}
 
 	if errMessage.String() != "" {

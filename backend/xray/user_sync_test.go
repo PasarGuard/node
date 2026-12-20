@@ -605,7 +605,7 @@ func TestExpiredCleanupExcludesPeerFromRestart(t *testing.T) {
 	cancel()
 	expired := time.Now().Add(-time.Second)
 	inbound := x.config.InboundConfigs[0]
-	if !errors.Is(x.revoke(ctx, inbound, "alice", &expired), context.Canceled) {
+	if !errors.Is(x.applyChange(ctx, inbound, "alice", nil, &expired), context.Canceled) {
 		t.Fatal("expected cancellation")
 	}
 	if peers := snapshotInboundForSerialization(inbound).Settings["peers"].([]*api.WireguardAccount); len(peers) != 0 {
@@ -694,4 +694,66 @@ func TestLostRemovalAndFailedAddRemainUserSpecific(t *testing.T) {
 		t.Fatalf("expected stream-safe replacement error, got %v", err)
 	}
 	assertOrdered(t, s.takeOrdered(), "vless:remove", "vless:lookup:alice", "vless:add")
+}
+
+func TestCanceledWireguardReduction(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		x, s := newWireguardXray(t)
+		wg := x.config.InboundConfigs[0]
+		x.config.InboundConfigs = []*Inbound{{Protocol: Vless, Tag: "vless"}, wg}
+		key := wireguardKey(1)
+		old := wireguardUser("alice", key, "", "10.0.0.0/24")
+		x.config.syncUsers([]*common.User{old})
+		next := wireguardUser("alice", key, "", "10.0.0.2/32")
+		ctx, cancel := context.WithCancel(t.Context())
+		s.cancelOnRemove = cancel
+		var err error
+		if batch {
+			err = x.UpdateUsers(ctx, []*common.User{next})
+		} else {
+			err = x.SyncUser(ctx, next)
+		}
+		cancel()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation, got %v", err)
+		}
+		if !slices.Contains(s.take(), "wg:add") {
+			t.Fatalf("batch=%v: skipped reduction", batch)
+		}
+		peers := snapshotInboundForSerialization(wg).Settings["peers"].([]*api.WireguardAccount)
+		if len(peers) != 1 || !slices.Equal(peers[0].AllowedIPs, next.Proxies.Wireguard.PeerIps) {
+			t.Fatal("restart retained wider policy")
+		}
+	}
+}
+
+func TestCanceledWireguardPolicyLimits(t *testing.T) {
+	x, s := newWireguardXray(t)
+	inbound := x.config.InboundConfigs[0]
+	key := wireguardKey(1)
+	x.config.syncUsers([]*common.User{wireguardUser("alice", key, "", "10.0.0.0/24")})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var deadline time.Time
+	for _, user := range []*common.User{
+		wireguardUser("alice", key, "", "10.0.0.0/23"),
+		wireguardUser("alice", wireguardKey(2), ""),
+		wireguardUser("alice", key, wireguardKey(3)),
+	} {
+		account, err := api.NewWireguardAccount(user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x.applyChange(ctx, inbound, "alice", account, &deadline)
+	}
+	assertOrdered(t, s.takeOrdered())
+	deadline = time.Now().Add(-time.Second)
+	account, err := api.NewWireguardAccount(wireguardUser("alice", key, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.applyChange(ctx, inbound, "alice", account, &deadline)
+	if inbound.clients["alice"] != nil {
+		t.Fatal("expired cleanup left wider policy eligible for restart")
+	}
 }
