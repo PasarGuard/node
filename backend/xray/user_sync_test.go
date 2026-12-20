@@ -757,3 +757,21 @@ func TestCanceledWireguardPolicyLimits(t *testing.T) {
 		t.Fatal("expired cleanup left wider policy eligible for restart")
 	}
 }
+
+func TestRejectedCanceledCleanupExcludesPeerFromRestart(t *testing.T) {
+	x, s := newWireguardXray(t)
+	x.config.syncUsers([]*common.User{wireguardUser("alice", wireguardKey(1), "")})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s.rejectNextRemove()
+	inbound := x.config.InboundConfigs[0]
+	var deadline time.Time
+	err := x.applyChange(ctx, inbound, "alice", nil, &deadline)
+	assertOrdered(t, s.takeOrdered(), "wg:remove")
+	if peers := snapshotInboundForSerialization(inbound).Settings["peers"].([]*api.WireguardAccount); len(peers) != 0 {
+		t.Fatal("restart would restore revoked peer")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+}

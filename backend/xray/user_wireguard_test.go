@@ -2,12 +2,14 @@ package xray
 
 import (
 	"encoding/base64"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/backend/xray/api"
 	"github.com/pasarguard/node/common"
 )
@@ -197,8 +199,9 @@ func TestSyncUserRetriesWireguardRemovalBeforeReplacement(t *testing.T) {
 	}
 	service.takeOrdered()
 	service.rejectNextRemove()
-	if err := x.SyncUser(ctx, newUser); err == nil {
-		t.Fatal("expected removal failure")
+	var removal backend.UserRemovalError
+	if err := x.SyncUser(ctx, newUser); !errors.As(err, &removal) {
+		t.Fatalf("expected UserRemovalError, got %T: %v", err, err)
 	}
 	assertOrdered(t, service.takeOrdered(), "wg:remove")
 	if got := x.config.InboundConfigs[0].clients[oldUser.Email].(*api.WireguardAccount).PublicKey; got != strings.Repeat("11", 32) {

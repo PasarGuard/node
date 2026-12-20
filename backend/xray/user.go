@@ -267,7 +267,7 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 				if rpcOutcomeUncertain(err) {
 					inbound.excludeRevokedUser(email)
 				}
-				return failure
+				return backend.UserRemovalError(failure.Error())
 			}
 			absent, confirmed := x.handler.InboundUserAbsent(ctx, inbound.Tag, email)
 			if !absent {
@@ -344,8 +344,8 @@ func (x *Xray) applyChange(ctx context.Context, inbound *Inbound, email string, 
 	if remaining := time.Until(*deadline); remaining > 0 {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(remaining, time.Second))
 		defer cancel()
-		if err := x.applyUser(cleanup, inbound, email, next); err == nil || (next == nil && inbound.Protocol == Wireguard) {
-			return err
+		if err := x.applyUser(cleanup, inbound, email, next); err == nil {
+			return nil
 		}
 	}
 	inbound.excludeRevokedUser(email)
