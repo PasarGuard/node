@@ -292,15 +292,15 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 	if err := x.handler.AddInboundUser(ctx, inbound.Tag, accountForAPI(inbound, next)); err != nil {
 		// A successful removal is committed even if the replacement
 		// fails. Never reauthorize a revoked key. In-place WireGuard
-		// updates have no removal, so keep the previous peer on failure.
+		// updates with lost replies need a safe restart policy and a retry.
 		if inbound.Protocol == Wireguard && (remove || previous == nil) && rpcOutcomeUncertain(err) {
 			// A new key may already be live. Keep a removal marker even
 			// when there was no previous account to exclude from restart.
 			inbound.excludeRevokedUser(email)
 		} else if remove {
 			inbound.removeUser(email)
-		} else if previous != nil && rpcOutcomeUncertain(err) {
-			inbound.markUncertain(previous)
+		} else if peer, ok := next.(*api.WireguardAccount); ok && previous != nil && rpcOutcomeUncertain(err) {
+			inbound.markUncertain(peer)
 		}
 		if lostRemoval != nil {
 			return backend.UserRemovalError(errors.Join(lostRemoval, err).Error())

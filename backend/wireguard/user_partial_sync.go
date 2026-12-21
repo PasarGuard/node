@@ -2,11 +2,13 @@ package wireguard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 
 	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
+	"github.com/pasarguard/node/pkg/stats"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
@@ -55,12 +57,15 @@ func (wg *WireGuard) SyncUserBatch(ctx context.Context, users []*common.User) er
 	return firstErr
 }
 
+// The pinned wgctrl internal/wglinux.buildBatches splits larger writes.
+const maxPeerConfigs = 32
+
 // Return zero to reconcile the next user individually. Stop at any dependency
 // on an earlier change, including a key that is about to become available.
 func (wg *WireGuard) applyDestructiveRun(ctx context.Context, users []*common.User) (int, error) {
 	// Above either limit the pinned wgctrl internal/wglinux.buildBatches
 	// issues separate netlink requests for each peer. Sample again instead.
-	const maxConfigs, maxIPs = 32, 256
+	const maxIPs = 256
 	if len(users) < 2 {
 		return 0, nil
 	}
@@ -70,7 +75,7 @@ func (wg *WireGuard) applyDestructiveRun(ctx context.Context, users []*common.Us
 	ips := 0
 run:
 	for _, user := range users {
-		if len(diff.PeerConfigs) == maxConfigs {
+		if len(diff.PeerConfigs) == maxPeerConfigs {
 			break
 		}
 		oldKey, current, ok := wg.peerStore.keyForEmail(user.GetEmail())
@@ -82,7 +87,7 @@ run:
 		}
 		peer := user.GetProxies().GetWireguard()
 		if peer.GetPublicKey() != "" && len(peer.GetPeerIps()) > 0 && shouldIncludeUserInInterface(user, wg.config.InterfaceName) {
-			if peer.GetPublicKey() == oldKey || len(diff.PeerConfigs)+2 > maxConfigs || ctx.Err() != nil {
+			if peer.GetPublicKey() == oldKey || len(diff.PeerConfigs)+2 > maxPeerConfigs || ctx.Err() != nil {
 				break
 			}
 			desired, err := wg.collectDesiredPeers([]*common.User{user})
@@ -159,7 +164,7 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 					return syncErr
 				}
 			}
-			if syncErr != nil {
+			if _, stillPending := wg.pendingCounters[desired.ParsedKey]; stillPending {
 				blocked = append(blocked, key)
 			}
 		}
@@ -284,24 +289,92 @@ func (wg *WireGuard) finishRevokedPeers(ctx context.Context) error {
 	if len(wg.pendingCounters) == 0 {
 		return nil
 	}
-	keys := make(map[wgtypes.Key]struct{}, len(wg.pendingCounters))
-	for key := range wg.pendingCounters {
-		keys[key] = struct{}{}
-	}
-	if !wg.samplePeersLocked(ctx, true, keys) {
-		return backend.RetryLater(fmt.Errorf("wireguard final counters unavailable"))
-	}
-	configs := make([]wgtypes.PeerConfig, 0, len(keys))
-	for key := range keys {
-		configs = append(configs, buildRemoveConfig(key))
-	}
-	if err := wg.applyPeerConfigs(configs); err != nil {
+	if err := wg.refreshPendingCounters(ctx); err != nil {
 		return err
 	}
-	for key := range keys {
-		wg.statsTracker.RemoveStats(key.String())
+	chunk := make([]wgtypes.PeerConfig, 0, min(len(wg.pendingCounters), maxPeerConfigs))
+	for key := range wg.pendingCounters {
+		chunk = append(chunk, buildRemoveConfig(key))
+		if len(chunk) == maxPeerConfigs {
+			if err := wg.removePendingChunk(ctx, chunk); err != nil {
+				return err
+			}
+			chunk = chunk[:0]
+		}
 	}
-	wg.pendingCounters = nil
+	if len(chunk) > 0 {
+		return wg.removePendingChunk(ctx, chunk)
+	}
+	return nil
+}
+
+func (wg *WireGuard) removePendingChunk(ctx context.Context, chunk []wgtypes.PeerConfig) error {
+	if err := ctx.Err(); err != nil {
+		return backend.RetryLater(err)
+	}
+	if err := wg.applyPeerConfigs(chunk); err != nil {
+		// A netlink error can follow any prefix of this write, including
+		// the entire chunk. Only retire keys confirmed absent on readback.
+		if readErr := wg.refreshPendingCounters(ctx); readErr != nil {
+			return backend.RetryLater(errors.Join(err, readErr))
+		}
+		for _, peer := range chunk {
+			if _, present := wg.pendingCounters[peer.PublicKey]; present {
+				return backend.RetryLater(err)
+			}
+		}
+		return nil
+	}
+	for _, peer := range chunk {
+		wg.retirePendingPeer(peer.PublicKey)
+	}
+	return nil
+}
+
+func (wg *WireGuard) retirePendingPeer(key wgtypes.Key) {
+	wg.statsTracker.RemoveStats(peerKeyString(key))
+	delete(wg.pendingCounters, key)
+	if len(wg.pendingCounters) == 0 {
+		wg.pendingCounters = nil
+	}
+}
+
+// A successful device dump also resolves removals whose acknowledgments
+// were lost. A failed or canceled read must leave all pending keys intact.
+func (wg *WireGuard) refreshPendingCounters(ctx context.Context) error {
+	wg.mu.RLock()
+	err := wg.ensureRunningWithManagerLocked()
+	manager := wg.manager
+	wg.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	device, err := manager.GetDevice()
+	if err != nil {
+		wg.logStatsDeviceReadError(err)
+		return backend.RetryLater(fmt.Errorf("wireguard final counters unavailable: %w", err))
+	}
+	if device == nil {
+		return backend.RetryLater(errors.New("wireguard device unavailable"))
+	}
+	present := make(map[wgtypes.Key]struct{}, len(wg.pendingCounters))
+	samples := make([]stats.Sample, 0, len(wg.pendingCounters))
+	for i := range device.Peers {
+		p := &device.Peers[i]
+		if email, ok := wg.pendingCounters[p.PublicKey]; ok {
+			present[p.PublicKey] = struct{}{}
+			samples = append(samples, stats.Sample{PublicKey: peerKeyString(p.PublicKey), Email: email, Rx: p.ReceiveBytes, Tx: p.TransmitBytes})
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return backend.RetryLater(err)
+	}
+	wg.statsTracker.UpdateStatsBatch(samples)
+	for key := range wg.pendingCounters {
+		if _, ok := present[key]; !ok {
+			wg.retirePendingPeer(key)
+		}
+	}
 	return nil
 }
 

@@ -3,6 +3,7 @@ package stats
 import (
 	"context"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -591,5 +592,44 @@ func TestOversizedResetKeepsRetiredAndCurrentBalances(t *testing.T) {
 	}
 	if len(st.GetUsersStats(t.Context(), false).Stats) != 0 {
 		t.Fatal("duplicate traffic after reset")
+	}
+}
+
+func TestRetiredOwnersPushResetOverGRPCLimit(t *testing.T) {
+	const limit = 64 << 20
+	st := New()
+	// Reuse a long name across distinct keys so the encoded response crosses
+	// the limit without allocating a 64 MiB wire buffer in the test.
+	former := strings.Repeat("x", 1<<20)
+	for i := range 64 {
+		key := strconv.Itoa(i)
+		updateSample(st, key, former, 1, 0, "")
+		st.SetOwner(key, "current")
+		updateSample(st, key, "current", 2, 0, "")
+	}
+	if got, err := st.GetUsersStatsLimited(t.Context(), true, limit); err != ErrResponseTooLarge || got != nil {
+		t.Fatalf("unexpected oversized reset result: %v", err)
+	}
+	// A named reset can still collect current balances after the rejection.
+	if got := st.GetStats(t.Context(), []string{"0"}, true).Stats; len(got) != 1 || got[0].Name != "current" || got[0].Value != 1 {
+		t.Fatal("current balance lost")
+	}
+	got := st.GetUsersStats(t.Context(), true).Stats
+	retired, current := 0, 0
+	for _, s := range got {
+		if s.Value != 1 {
+			t.Fatalf("unexpected delta: %d", s.Value)
+		}
+		if s.Name == former {
+			retired++
+		} else if s.Name == "current" {
+			current++
+		}
+	}
+	if retired != 64 || current != 63 {
+		t.Fatalf("retired=%d current=%d", retired, current)
+	}
+	if len(st.GetUsersStats(t.Context(), true).Stats) != 0 {
+		t.Fatal("duplicate traffic")
 	}
 }

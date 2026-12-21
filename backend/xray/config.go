@@ -343,9 +343,12 @@ func (i *Inbound) updateUsers(accounts []api.Account, removeEmails []string) {
 	}
 }
 
-// A single pointer fits directly in the existing account interface. The
-// distinct type flags an unconfirmed update without a second per-peer map.
-type uncertainPeer struct{ *api.WireguardAccount }
+// An ambiguous update needs a live retry even when the requested policy
+// matches the safe restart policy. Incomparable policies have no safe choice.
+type uncertainPeer struct {
+	*api.WireguardAccount
+	excludeFromRestart bool
+}
 
 func committedAccount(account api.Account) api.Account {
 	if peer, ok := account.(uncertainPeer); ok {
@@ -354,10 +357,26 @@ func committedAccount(account api.Account) api.Account {
 	return account
 }
 
-func (i *Inbound) markUncertain(peer *api.WireguardAccount) {
+func (i *Inbound) markUncertain(next *api.WireguardAccount) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.clients[peer.GetEmail()] = uncertainPeer{peer}
+	current := i.clients[next.GetEmail()]
+	previous, _ := committedAccount(current).(*api.WireguardAccount)
+	uncertain, _ := current.(uncertainPeer)
+	// Either policy could be live. Only restart with a policy covered by
+	// both, including any restrictions from earlier lost replies.
+	switch {
+	case uncertain.excludeFromRestart:
+		return
+	case narrowsPeer(previous, next):
+		uncertain.WireguardAccount = next
+	case narrowsPeer(next, previous):
+		uncertain.WireguardAccount = previous
+	default:
+		uncertain.WireguardAccount = previous
+		uncertain.excludeFromRestart = true
+	}
+	i.clients[next.GetEmail()] = uncertain
 }
 
 func (i *Inbound) hasAccount(account api.Account) bool {
@@ -532,6 +551,9 @@ func snapshotInboundForSerialization(inbound *Inbound) *Inbound {
 		peers := make([]*api.WireguardAccount, 0, len(inbound.clients))
 		for _, account := range inbound.clients {
 			if account == nil { // Pending removal, retained only for live retries.
+				continue
+			}
+			if peer, ok := account.(uncertainPeer); ok && peer.excludeFromRestart {
 				continue
 			}
 			if a, ok := committedAccount(account).(*api.WireguardAccount); ok {

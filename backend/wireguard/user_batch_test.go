@@ -333,3 +333,124 @@ func TestCanceledExpansionRetainsUnreadCountersWithoutAccess(t *testing.T) {
 		t.Fatalf("wrong balances: %v", got)
 	}
 }
+
+func TestPendingCleanupReconcilesPartialRemoval(t *testing.T) {
+	for _, lostRead := range []bool{false, true} {
+		k := newCounterKernel()
+		wg := newCounterTestWG(t, k)
+		wg.pendingCounters = make(map[wgtypes.Key]string)
+		for i := range 70 {
+			key := wgtypes.Key{byte(i + 1)}
+			k.peers[key] = &wgtypes.Peer{PublicKey: key, ReceiveBytes: 7, LastHandshakeTime: time.Now()}
+			wg.pendingCounters[key] = key.String()
+		}
+		calls := 0
+		wg.manager.client = &fakeWGClient{deviceFn: func(name string) (*wgtypes.Device, error) {
+			if lostRead && calls == 2 {
+				return nil, errors.New("lost readback")
+			}
+			return k.Device(name)
+		}, configureDeviceFn: func(name string, cfg wgtypes.Config) error {
+			calls++
+			if len(cfg.Peers) > 32 {
+				t.Fatalf("unbounded removal of %d keys", len(cfg.Peers))
+			}
+			if calls == 2 {
+				cfg.Peers = cfg.Peers[:3]
+				if err := k.ConfigureDevice(name, cfg); err != nil {
+					return err
+				}
+				return errors.New("partial write")
+			}
+			return k.ConfigureDevice(name, cfg)
+		}}
+		if err := wg.finishRevokedPeers(t.Context()); !backend.IsRetryLater(err) {
+			t.Fatalf("expected retry, got %v", err)
+		}
+		want := 35
+		if lostRead {
+			want = 38
+		}
+		if len(wg.pendingCounters) != want || len(k.peers) != 35 {
+			t.Fatalf("pending=%d kernel=%d", len(wg.pendingCounters), len(k.peers))
+		}
+		first := wg.statsTracker.GetUsersStats(t.Context(), true).Stats
+		if len(first) != 70 {
+			t.Fatalf("got %d balances", len(first))
+		}
+		wg.manager.client = k
+		if err := wg.finishRevokedPeers(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(wg.pendingCounters) != 0 || len(k.peers) != 0 || len(wg.statsTracker.GetUsersStats(t.Context(), true).Stats) != 0 {
+			t.Fatal("cleanup failed or double counted")
+		}
+	}
+}
+
+func TestPendingCleanupMissingOrLostReply(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		k := newCounterKernel()
+		wg := newCounterTestWG(t, k)
+		key := wgtypes.Key{1}
+		wg.pendingCounters = map[wgtypes.Key]string{key: "alice"}
+		if !missing {
+			k.peers[key] = &wgtypes.Peer{PublicKey: key, ReceiveBytes: 9, LastHandshakeTime: time.Now()}
+		}
+		wg.manager.client = &fakeWGClient{deviceFn: k.Device, configureDeviceFn: func(name string, cfg wgtypes.Config) error {
+			if err := k.ConfigureDevice(name, cfg); err != nil {
+				return err
+			}
+			return errors.New("reply lost")
+		}}
+		if err := wg.finishRevokedPeers(t.Context()); err != nil || len(wg.pendingCounters) != 0 {
+			t.Fatalf("pending=%v err=%v", wg.pendingCounters, err)
+		}
+		if !missing {
+			got := wg.statsTracker.GetUsersStats(t.Context(), true).Stats
+			if len(got) != 1 || got[0].Value != 9 {
+				t.Fatal(got)
+			}
+		}
+		wg.manager.client = k
+		if err := wg.Restart(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDeferredRotationPreservesOldPeer(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		wg, k, a, _ := batchFixture(t)
+		c := mustGeneratePublicKey(t)
+		if err := wg.SyncUser(t.Context(), counterTestUser("carol", c, "10.74.0.128/25")); err != nil {
+			t.Fatal(err)
+		}
+		next := mustGeneratePublicKey(t)
+		pending := dummyKey(next)
+		k.peers[pending] = &wgtypes.Peer{PublicKey: pending}
+		wg.pendingCounters = map[wgtypes.Key]string{pending: "former"}
+		wg.manager.client = &fakeWGClient{deviceFn: func(string) (*wgtypes.Device, error) { return nil, errors.New("unavailable") }, configureDeviceFn: k.ConfigureDevice}
+		users := []*common.User{counterTestUser("alice", next, "10.74.0.2/32"), {Email: "bob"}, counterTestUser("carol", c, "10.74.0.130/32")}
+		syncUsers := wg.UpdateUsers
+		if full {
+			syncUsers = wg.SyncUsers
+		}
+		if err := syncUsers(t.Context(), users); !backend.IsRetryLater(err) {
+			t.Fatal(err)
+		}
+		if p := wg.peerStore.GetByEmail("alice"); p == nil || p.PublicKey.String() != a || k.peers[p.PublicKey] == nil {
+			t.Fatal("original peer removed during deferred rotation")
+		}
+		if wg.peerStore.GetByEmail("bob") != nil || wg.peerStore.GetByEmail("carol").AllowedIPs[0].String() != "10.74.0.130/32" {
+			t.Fatal("revocation or reduction skipped")
+		}
+		wg.manager.client = k
+		if err := syncUsers(t.Context(), users); err != nil {
+			t.Fatal(err)
+		}
+		if wg.peerStore.GetByEmail("alice").PublicKey != pending || len(k.peers) != 2 {
+			t.Fatal("rotation retry failed")
+		}
+	}
+}

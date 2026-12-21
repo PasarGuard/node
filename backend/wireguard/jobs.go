@@ -57,6 +57,14 @@ func (wg *WireGuard) updateConnectedPeers(ctx context.Context) {
 	wg.samplePeersLocked(ctx, false, nil)
 }
 
+func peerKeyString(key wgtypes.Key) string {
+	// Key.String allocates both an encoding buffer and its string.
+	// Keep the fixed-size base64 buffer on the stack.
+	var encoded [(wgtypes.KeyLen + 2) / 3 * 4]byte
+	base64.StdEncoding.Encode(encoded[:], key[:])
+	return string(encoded[:])
+}
+
 // samplePeersLocked reads the peer counters into the tracker. The caller holds syncMu.
 // Before a ReplacePeers it reads every peer that has completed a handshake, not only the
 // recently active ones, because their counters are about to be destroyed.
@@ -128,15 +136,8 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, on
 				continue
 			}
 		}
-		// Key.String allocates both an encoding buffer and its string.
-		// Keep the fixed-size base64 buffer on the stack.
-		var encoded [(wgtypes.KeyLen + 2) / 3 * 4]byte
-		base64.StdEncoding.Encode(encoded[:], peer.PublicKey[:])
-		peerKey := string(encoded[:])
+		peerKey := peerKeyString(peer.PublicKey)
 		email, ok := wg.peerStore.emailForKey(peerKey)
-		if !ok && only != nil {
-			email, ok = wg.pendingCounters[peer.PublicKey]
-		}
 		if !ok {
 			continue
 		}

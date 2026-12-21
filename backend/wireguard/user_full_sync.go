@@ -28,16 +28,24 @@ func (wg *WireGuard) syncUsersFull(ctx context.Context, users []*common.User) er
 		}
 		// Avoid ReplacePeers until the disabled peers are accounted for.
 		// Still enforce removals and same-owner policy reductions in place.
+		// Treat absent owners as explicit revocations. Deferring a new key
+		// must also protect its owner's old key and any occupied prefixes.
+		touched := make(map[string]struct{}, len(existingByKey))
+		for _, old := range existingByKey {
+			touched[old.Email] = struct{}{}
+		}
+		var blocked []string
 		for key, next := range desiredPeers {
 			old := existingByKey[key]
-			if old == nil {
-				delete(desiredPeers, key)
-				continue
+			if old == nil || old.Email != next.Email || !allowedIPsCovered(old, next) {
+				blocked = append(blocked, key)
+				if old != nil {
+					delete(touched, old.Email)
+				}
 			}
-			if old.Email != next.Email || !allowedIPsCovered(old, next) {
-				delete(existingByKey, key)
-				delete(desiredPeers, key)
-			}
+		}
+		if len(blocked) > 0 {
+			deferPeerChanges(existingByKey, desiredPeers, touched, blocked)
 		}
 		safe, buildErr := wg.buildSyncDiff(existingByKey, desiredPeers)
 		if buildErr != nil {

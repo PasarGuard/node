@@ -34,16 +34,17 @@ var recordingTags = []string{"vless", "vmess", "trojan", "ss", "ss2022", "hyster
 
 type recordingInboundService struct {
 	command.UnimplementedHandlerServiceServer
-	mu             sync.Mutex
-	operations     []string
-	failAdds       int
-	failRemoves    int
-	cancelOnAdd    context.CancelFunc
-	cancelOnRemove context.CancelFunc
-	stallRetry     bool
-	addErr         error
-	removeErr      error
-	lookup         *command.GetInboundUserResponse
+	mu                sync.Mutex
+	operations        []string
+	failAdds          int
+	commitBeforeError bool
+	failRemoves       int
+	cancelOnAdd       context.CancelFunc
+	cancelOnRemove    context.CancelFunc
+	stallRetry        bool
+	addErr            error
+	removeErr         error
+	lookup            *command.GetInboundUserResponse
 }
 
 func (s *recordingInboundService) AlterInbound(ctx context.Context, request *command.AlterInboundRequest) (*command.AlterInboundResponse, error) {
@@ -66,6 +67,13 @@ func (s *recordingInboundService) AlterInbound(ctx context.Context, request *com
 	}
 	if operation == "add" && s.failAdds > 0 {
 		s.failAdds--
+		if s.commitBeforeError {
+			op, err := request.Operation.GetInstance()
+			if err != nil {
+				return nil, err
+			}
+			s.lookup = &command.GetInboundUserResponse{Users: []*protocol.User{op.(*command.AddUserOperation).User}}
+		}
 		if s.addErr != nil {
 			return nil, s.addErr
 		}
@@ -990,4 +998,40 @@ func TestLostRevocationCannotRestoreCachedAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertOrdered(t, s.takeOrdered(), "vless:remove", "vless:add")
+}
+
+func TestAmbiguousPolicyChangesStayRestrictedAcrossClones(t *testing.T) {
+	x, s := newWireguardXray(t)
+	key := wireguardKey(1)
+	x.config.syncUsers([]*common.User{wireguardUser("alice", key, "", "10.0.0.0/24")})
+	s.addErr = status.Error(codes.Unavailable, "reply lost")
+	for i, prefix := range []string{"10.0.0.2/32", "10.0.0.0/25", "10.0.0.3/32", "10.0.0.0/24"} {
+		s.rejectNextAdd()
+		if err := x.SyncUser(t.Context(), wireguardUser("alice", key, "", prefix)); err == nil {
+			t.Fatal("expected lost reply")
+		}
+		clone, err := x.config.Clone()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, cfg := range []*Config{x.config, clone} {
+			peers := snapshotInboundForSerialization(cfg.InboundConfigs[0]).Settings["peers"].([]*api.WireguardAccount)
+			if i < 2 {
+				if len(peers) != 1 || !slices.Equal(peers[0].AllowedIPs, []string{"10.0.0.2/32"}) {
+					t.Fatalf("wider restart after %s: %v", prefix, peers)
+				}
+			} else if len(peers) != 0 {
+				t.Fatalf("incompatible policies retained after %s", prefix)
+			}
+		}
+		x.setConfig(clone)
+	}
+	next := wireguardUser("alice", key, "", "10.0.0.3/32")
+	if err := x.SyncUser(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	peers := snapshotInboundForSerialization(x.config.InboundConfigs[0]).Settings["peers"].([]*api.WireguardAccount)
+	if len(peers) != 1 || !slices.Equal(peers[0].AllowedIPs, next.Proxies.Wireguard.PeerIps) {
+		t.Fatal("successful retry did not confirm policy")
+	}
 }

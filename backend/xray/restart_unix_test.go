@@ -390,3 +390,58 @@ func TestRestartEnforcesUncachedRevocationDespiteValidationError(t *testing.T) {
 		t.Fatalf("expected restart and validation error, got %v", err)
 	}
 }
+
+func TestLostReductionDoesNotWidenPolicyOnRestart(t *testing.T) {
+	x, s := newWireguardXray(t)
+	key := wireguardKey(1)
+	x.config.syncUsers([]*common.User{wireguardUser("alice", key, "", "10.0.0.0/24")})
+	next := wireguardUser("alice", key, "", "10.0.0.2/32")
+	s.commitBeforeError = true
+	s.addErr = status.Error(codes.Unavailable, "reply lost")
+	s.rejectNextAdd()
+	if err := x.SyncUser(t.Context(), next); err == nil || t.Context().Err() != nil {
+		t.Fatalf("unexpected result %v", err)
+	}
+	live := x.handler.LiveWireguardPeer(t.Context(), "wg", "alice")
+	if live == nil || len(live.AllowedIPs) != 1 || live.AllowedIPs[0] != "10.0.0.2/32" {
+		t.Fatal("reduction was not committed")
+	}
+	s.takeOrdered()
+	stats := &fakeStatsService{}
+	stats.healthy.Store(true)
+	restarted := newFakeCoreXray(t, stats)
+	restarted.cfg.Debug = true
+	clone, err := x.config.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.setConfig(clone)
+	if err := restarted.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(restarted.core.configPath, "xray.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Inbounds []struct {
+			Settings struct{ Peers []api.WireguardAccount }
+		}
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	peers := cfg.Inbounds[0].Settings.Peers
+	if len(peers) != 1 || len(peers[0].AllowedIPs) != 1 || peers[0].AllowedIPs[0] != "10.0.0.2/32" {
+		t.Fatalf("restart policy: %+v", peers)
+	}
+	x.setConfig(clone)
+	if err := x.SyncUser(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	assertOrdered(t, s.takeOrdered(), "wg:add")
+	if err := x.SyncUser(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	assertOrdered(t, s.takeOrdered())
+}

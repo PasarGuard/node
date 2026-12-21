@@ -14,8 +14,9 @@ func cloneAccount(account api.Account) api.Account {
 	case *api.WireguardAccount:
 		peer := *a
 		peer.AllowedIPs = slices.Clone(a.AllowedIPs)
-		if _, uncertain := account.(uncertainPeer); uncertain {
-			return uncertainPeer{&peer}
+		if uncertain, ok := account.(uncertainPeer); ok {
+			uncertain.WireguardAccount = &peer
+			return uncertain
 		}
 		return &peer
 	case *api.VmessAccount:
