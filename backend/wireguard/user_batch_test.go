@@ -779,9 +779,15 @@ func TestFailedNarrowingRecordsWhatTheDeviceShows(t *testing.T) {
 		if peer == nil || peer.PublicKey != p1 || len(peer.AllowedIPs) != len(want) {
 			t.Fatalf("applied=%v: recorded %+v", applied, peer)
 		}
-		for _, ipNet := range peer.AllowedIPs {
-			if _, ok := want[ipNet.String()]; !ok {
-				t.Fatalf("applied=%v: recorded unexpected prefix %s in %+v", applied, ipNet.String(), peer.AllowedIPs)
+		// The fixture has no duplicate prefixes, so the recorded set must
+		// match want exactly in both directions.
+		got := prefixSet(peer.AllowedIPs)
+		if len(got) != len(want) {
+			t.Fatalf("applied=%v: recorded %v, want %v", applied, peer.AllowedIPs, want)
+		}
+		for prefix := range want {
+			if _, ok := got[prefix]; !ok {
+				t.Fatalf("applied=%v: missing prefix %s in %+v", applied, prefix, peer.AllowedIPs)
 			}
 		}
 	}
