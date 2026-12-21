@@ -609,28 +609,31 @@ func TestOversizedResetKeepsRetiredAndCurrentBalances(t *testing.T) {
 	}
 }
 
-func TestUsersStatsResetDropsBalanceThatCannotFit(t *testing.T) {
+func TestUsersStatsResetKeepsBalanceThatCannotFit(t *testing.T) {
 	st := New()
-	updateSample(st, "huge", strings.Repeat("x", 64), 42, 0, "")
+	huge := strings.Repeat("x", 64)
+	updateSample(st, "huge", huge, 42, 0, "")
 	updateSample(st, "key", "alice", 7, 0, "")
 	only := New()
 	updateSample(only, "key", "alice", 7, 0, "")
 	limit := proto.Size(only.GetUsersStats(t.Context(), false))
-	// A poll without reset leaves the oversized balance pending.
-	if got, err := st.GetUsersStatsLimited(t.Context(), false, limit); err != nil || len(got.Stats) != 1 || got.Stats[0].Name != "alice" {
-		t.Fatalf("reply=%v err=%v", got, err)
+	for range 2 {
+		reply, err := st.GetUsersStatsLimited(t.Context(), true, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if proto.Size(reply) > limit {
+			t.Fatalf("reply of %d bytes exceeds the limit", proto.Size(reply))
+		}
 	}
-	reply, err := st.GetUsersStatsLimited(t.Context(), true, limit)
-	if err != nil {
-		t.Fatal(err)
+	// The reset never discards the balance no reply can carry: an
+	// unlimited caller still collects it, and nothing else is repeated.
+	got := st.GetUsersStats(t.Context(), true).Stats
+	if len(got) != 1 || got[0].Name != huge || got[0].Value != 42 {
+		t.Fatalf("pending after limited resets: %v", got)
 	}
-	if len(reply.Stats) != 1 || reply.Stats[0].Name != "alice" || reply.Stats[0].Value != 7 || proto.Size(reply) > limit {
-		t.Fatalf("reply: %v", reply.Stats)
-	}
-	// The reset drops the balance that no reply can carry instead of
-	// repeating it on every poll.
-	if got := st.GetUsersStats(t.Context(), true).Stats; len(got) != 0 {
-		t.Fatalf("pending after reset: %v", got)
+	if _, logged := st.oversized["huge"]; !logged {
+		t.Fatal("oversized balance was not reported in the log")
 	}
 }
 

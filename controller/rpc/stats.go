@@ -24,7 +24,8 @@ func (s *Service) GetStats(ctx context.Context, request *common.StatRequest) (*c
 		return nil, err
 	}
 
-	if request.GetType() == common.StatType_UsersStat && request.GetReset_() {
+	// Bound read-only polls too, so a large snapshot still gets a reply.
+	if request.GetType() == common.StatType_UsersStat {
 		ctx = context.WithValue(ctx, statspkg.ResponseLimitKey{}, maxMsgSize)
 	}
 	stats, err := backend.GetStats(ctx, request)

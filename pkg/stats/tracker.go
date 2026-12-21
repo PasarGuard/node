@@ -39,6 +39,8 @@ type delta struct{ rx, tx int64 }
 type Tracker struct {
 	stats   map[string]*Entry
 	retired map[owner]delta // one outstanding balance per former owner and key
+	// oversized holds keys already logged for a balance too large for any reply.
+	oversized map[string]struct{}
 
 	mu sync.RWMutex
 }
@@ -154,7 +156,8 @@ var statsField = (&common.StatResponse{}).ProtoReflect().Descriptor().Fields().B
 // GetUsersStatsLimited reports the pending balances that fit in limit encoded
 // bytes. A reset commits only the balances in the reply, so the rest stay
 // pending for the next poll instead of blocking every later reset. A balance
-// that could never fit is logged and dropped by the reset.
+// too large for any reply stays pending too, so it is never lost, and is
+// logged once.
 // A zero limit leaves non-RPC callers unrestricted.
 func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit int) (*common.StatResponse, error) {
 	if reset {
@@ -171,7 +174,6 @@ func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit i
 
 	// fits keeps the stats appended after start if the reply stays within
 	// limit. A balance's uplink and downlink are kept or dropped together.
-	// It returns false only for a balance that a later poll can report.
 	size := 0
 	fits := func(start int, key string) bool {
 		if limit <= 0 {
@@ -187,13 +189,15 @@ func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit i
 		}
 		clear(response.Stats[start:])
 		response.Stats = response.Stats[:start]
-		if n <= limit {
-			return false
+		if _, logged := st.oversized[key]; n > limit && reset && !logged {
+			// Only a reset holds the write lock needed to record the warning.
+			log.Printf("traffic balance of key %s stays pending: its %d bytes exceed the %d-byte reply limit", key, n, limit)
+			if st.oversized == nil {
+				st.oversized = make(map[string]struct{})
+			}
+			st.oversized[key] = struct{}{}
 		}
-		if reset {
-			log.Printf("dropping traffic balance of key %s: its %d bytes exceed the %d-byte reply limit", key, n, limit)
-		}
-		return true
+		return false
 	}
 	// Balances left out of the reply. Allocated only once the limit is hit.
 	var skippedRetired map[owner]struct{}
@@ -402,6 +406,7 @@ func (st *Tracker) ClearAllStats() {
 	defer st.mu.Unlock()
 	st.stats = make(map[string]*Entry)
 	st.retired = nil
+	st.oversized = nil
 }
 
 // CleanupDeletedEntries removes deleted peers once their remaining delta is fully accounted.
