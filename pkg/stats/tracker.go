@@ -1,8 +1,10 @@
 package stats
 
 import (
+	"cmp"
 	"context"
 	"log"
+	"slices"
 	"sync"
 	"time"
 
@@ -41,10 +43,12 @@ type Tracker struct {
 	retired map[owner]delta // one outstanding balance per former owner and key
 	// oversized holds keys already logged for a balance too large for any reply.
 	oversized map[string]struct{}
-	// Balances a limited reset left pending. The next limited reply offers
-	// them first, so a steady stream of new balances cannot starve them.
-	carriedRetired map[owner]struct{}
-	carried        map[string]struct{}
+	// Balances a reset left pending, with the reset that first left each one
+	// out. The next reply offers them oldest first, before any new balance,
+	// so a steady stream of new balances of either kind cannot starve them.
+	carriedRetired map[owner]uint64
+	carried        map[string]uint64
+	resets         uint64
 
 	mu sync.RWMutex
 }
@@ -226,15 +230,29 @@ func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit i
 			skipped[key] = struct{}{}
 		}
 	}
-	// Balances left pending by the last limited reset go first.
-	for id := range st.carriedRetired {
-		if pending, ok := st.retired[id]; ok {
-			addRetired(id, pending)
+	// Balances left pending by earlier resets go first, longest waiting first.
+	type waiting struct {
+		since  uint64
+		id     owner
+		active bool
+	}
+	queue := make([]waiting, 0, len(st.carriedRetired)+len(st.carried))
+	for id, since := range st.carriedRetired {
+		if _, ok := st.retired[id]; ok {
+			queue = append(queue, waiting{since: since, id: id})
 		}
 	}
-	for key := range st.carried {
-		if entry, ok := st.stats[key]; ok {
-			addActive(key, entry)
+	for key, since := range st.carried {
+		if _, ok := st.stats[key]; ok {
+			queue = append(queue, waiting{since: since, id: owner{key: key}, active: true})
+		}
+	}
+	slices.SortFunc(queue, func(a, b waiting) int { return cmp.Compare(a.since, b.since) })
+	for _, w := range queue {
+		if w.active {
+			addActive(w.id.key, st.stats[w.id.key])
+		} else {
+			addRetired(w.id, st.retired[w.id])
 		}
 	}
 	for id, pending := range st.retired {
@@ -259,7 +277,30 @@ func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit i
 		if len(st.retired) == 0 {
 			st.retired = nil
 		}
-		st.carriedRetired, st.carried = skippedRetired, skipped
+		st.resets++
+		var carriedRetired map[owner]uint64
+		for id := range skippedRetired {
+			if carriedRetired == nil {
+				carriedRetired = make(map[owner]uint64, len(skippedRetired))
+			}
+			since, ok := st.carriedRetired[id]
+			if !ok {
+				since = st.resets
+			}
+			carriedRetired[id] = since
+		}
+		var carried map[string]uint64
+		for key := range skipped {
+			if carried == nil {
+				carried = make(map[string]uint64, len(skipped))
+			}
+			since, ok := st.carried[key]
+			if !ok {
+				since = st.resets
+			}
+			carried[key] = since
+		}
+		st.carriedRetired, st.carried = carriedRetired, carried
 		for key, entry := range st.stats {
 			if _, keep := skipped[key]; keep {
 				continue

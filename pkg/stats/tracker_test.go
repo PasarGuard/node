@@ -708,3 +708,42 @@ func TestLimitedResetDeliversCarriedBalanceFirst(t *testing.T) {
 		t.Fatal("active balance starved behind new former-owner balances")
 	}
 }
+
+// Carried balances are offered longest waiting first, whatever their kind,
+// so a backlog of former-owner balances cannot keep leapfrogging an active
+// balance that has waited longer.
+func TestLimitedResetDeliversOldestCarriedBalance(t *testing.T) {
+	st := New()
+	updateSample(st, "key", "alice", 7, 0, "")
+	retire := func(i int) {
+		key, name := fmt.Sprintf("r%02d", i), fmt.Sprintf("rxx%02d", i)
+		updateSample(st, key, name, 7, 0, "")
+		st.SetOwner(key, "other")
+	}
+	retire(0)
+	retire(1)
+	only := New()
+	updateSample(only, "key", "alice", 7, 0, "")
+	limit := proto.Size(only.GetUsersStats(t.Context(), false))
+	delivered := -1
+	for i := range 4 {
+		if i > 0 {
+			retire(i + 1)
+		}
+		reply, err := st.GetUsersStatsLimited(t.Context(), true, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(reply.Stats) != 1 || proto.Size(reply) > limit {
+			t.Fatalf("poll %d: reply %v", i, reply.Stats)
+		}
+		if reply.Stats[0].Name == "alice" && delivered < 0 {
+			delivered = i
+		}
+	}
+	// Alice and one former-owner balance are both left out of the first
+	// poll; at worst that balance goes first, and Alice goes next.
+	if delivered < 0 || delivered > 2 {
+		t.Fatalf("active balance delivered at poll %d", delivered)
+	}
+}
