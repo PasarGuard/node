@@ -410,6 +410,9 @@ func (wg *WireGuard) refreshPendingCounters(ctx context.Context) error {
 	if len(present) < len(wg.pendingCounters) {
 		// A dump can omit a live peer. Retire a key only when a second dump
 		// agrees; one it shows stays pending and is removed next.
+		if err := ctx.Err(); err != nil {
+			return backend.RetryLater(err)
+		}
 		device, err = manager.GetDevice()
 		if err != nil {
 			wg.logStatsDeviceReadError(err)

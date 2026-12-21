@@ -512,12 +512,13 @@ func TestTransferOfKeyMissingFromKernel(t *testing.T) {
 // revoked peer would stay installed while its pending state was cleared.
 func TestPendingCleanupConfirmsAbsenceWithSecondDump(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		inKernel, readFail bool
+		name                       string
+		inKernel, readFail, cancel bool
 	}{
 		{name: "omitted once", inKernel: true},
 		{name: "really gone"},
 		{name: "confirming read fails", inKernel: true, readFail: true},
+		{name: "canceled before confirming", inKernel: true, cancel: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			k := newCounterKernel()
@@ -527,6 +528,8 @@ func TestPendingCleanupConfirmsAbsenceWithSecondDump(t *testing.T) {
 				k.peers[key] = &wgtypes.Peer{PublicKey: key, ReceiveBytes: 7, LastHandshakeTime: time.Now()}
 			}
 			wg.pendingCounters = map[wgtypes.Key]string{key: "alice"}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			reads := 0
 			wg.manager.client = &fakeWGClient{configureDeviceFn: k.ConfigureDevice, deviceFn: func(name string) (*wgtypes.Device, error) {
 				reads++
@@ -534,13 +537,22 @@ func TestPendingCleanupConfirmsAbsenceWithSecondDump(t *testing.T) {
 				switch {
 				case reads == 1:
 					d.Peers = nil // the first dump omits every peer
+					if tc.cancel {
+						cancel()
+					}
 				case reads == 2 && tc.readFail:
 					return nil, errors.New("read failed")
 				}
 				return d, err
 			}}
 
-			err := wg.finishRevokedPeers(t.Context())
+			err := wg.finishRevokedPeers(ctx)
+			if tc.cancel {
+				if !backend.IsRetryLater(err) || reads != 1 || len(wg.pendingCounters) != 1 || len(k.peers) != 1 {
+					t.Fatalf("err=%v reads=%d pending=%d kernel=%d", err, reads, len(wg.pendingCounters), len(k.peers))
+				}
+				return
+			}
 			if tc.readFail {
 				if !backend.IsRetryLater(err) || len(wg.pendingCounters) != 1 || len(k.peers) != 1 {
 					t.Fatalf("err=%v pending=%d kernel=%d", err, len(wg.pendingCounters), len(k.peers))
