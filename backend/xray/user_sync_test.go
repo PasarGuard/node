@@ -1070,3 +1070,66 @@ func TestRemovalFoundNoUser(t *testing.T) {
 		}
 	}
 }
+
+// An unreachable core concerns every later user, so a revocation that fails
+// with Unavailable must stop the user stream (retry-later) instead of being
+// blamed on one user. Every inbound is still tried, so a restart cannot
+// restore the revoked access. A definite rejection stays user-specific.
+func TestRevocationFailureScope(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		removeErr   error
+		retryLater  bool
+		userSpecifc bool
+	}{
+		{"unreachable", status.Error(codes.Unavailable, "connection refused"), true, false},
+		{"rejected", status.Error(codes.Unknown, "remove rejected"), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x, service := newRecordingXray(t)
+			ctx := syncContext(t)
+			if err := x.SyncUser(ctx, recordingUser("1.alice", recordingTags...)); err != nil {
+				t.Fatal(err)
+			}
+			service.take()
+			service.failRemoves = 1 << 20
+			service.removeErr = tc.removeErr
+
+			err := x.SyncUser(ctx, recordingUser("1.alice"))
+			if backend.IsRetryLater(err) != tc.retryLater || backend.IsUserSyncError(err) != tc.userSpecifc {
+				t.Fatalf("err=%v retryLater=%v userSpecific=%v", err, backend.IsRetryLater(err), backend.IsUserSyncError(err))
+			}
+			ops := service.take()
+			for _, tag := range recordingTags {
+				if !slices.Contains(ops, tag+":remove") {
+					t.Fatalf("revocation not attempted on %s: %v", tag, ops)
+				}
+			}
+			if tc.retryLater {
+				for _, tag := range recordingTags {
+					if _, ok := cachedClient(x, tag, "1.alice"); ok {
+						t.Fatalf("a restart would restore 1.alice on %s", tag)
+					}
+				}
+			}
+
+			service.removeErr = tc.removeErr
+			err = x.UpdateUsers(ctx, []*common.User{recordingUser("1.alice")})
+			if backend.IsRetryLater(err) != tc.retryLater {
+				t.Fatalf("UpdateUsers err=%v", err)
+			}
+		})
+	}
+}
+
+// A replacement add that cannot reach the core is retry-later too.
+func TestGrantToUnreachableXrayIsRetryLater(t *testing.T) {
+	x, service := newRecordingXray(t)
+	ctx := syncContext(t)
+	service.failAdds = 1 << 20
+	service.addErr = status.Error(codes.Unavailable, "connection refused")
+	err := x.SyncUser(ctx, recordingUser("1.alice", "vless"))
+	if !backend.IsRetryLater(err) || backend.IsUserSyncError(err) {
+		t.Fatalf("err=%v", err)
+	}
+}

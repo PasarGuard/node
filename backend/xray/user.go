@@ -246,6 +246,23 @@ func rpcOutcomeUncertain(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// xrayUnreachable reports a failure that concerns the core rather than one user.
+// The request may still have been applied, so it stays uncertain as well.
+func xrayUnreachable(err error) bool {
+	return status.Code(err) == codes.Unavailable
+}
+
+// removalError keeps a failed revocation specific to its user, unless the
+// core was unreachable, which every later user in the stream would hit too.
+func removalError(failure error, causes ...error) error {
+	for _, cause := range causes {
+		if xrayUnreachable(cause) {
+			return backend.RetryLater(failure)
+		}
+	}
+	return backend.UserRemovalError(failure.Error())
+}
+
 // removalFoundNoUser reports Xray's definite answer that email is not on the
 // inbound ("User x not found." from VLESS, VMess, Trojan and Shadowsocks,
 // "user x not found" from Masque), which needs no confirming lookup.
@@ -268,7 +285,7 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 	if peer, ok := next.(*api.WireguardAccount); ok {
 		remove = known && (previous == nil || wireguardPeerReplaced(previous, peer))
 	}
-	var lostRemoval error
+	var lostRemoval, removeErr error
 	if remove {
 		err := x.handler.RemoveInboundUser(ctx, inbound.Tag, email)
 		if err != nil && (next == nil || known) {
@@ -277,7 +294,7 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 				if rpcOutcomeUncertain(err) {
 					inbound.excludeRevokedUser(email)
 				}
-				return backend.UserRemovalError(failure.Error())
+				return removalError(failure, err)
 			}
 			absent, confirmed := removalFoundNoUser(err, email), true
 			if !absent {
@@ -290,11 +307,11 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 						// suppress a later request to restore this account.
 						inbound.excludeRevokedUser(email)
 					}
-					return backend.UserRemovalError(failure.Error())
+					return removalError(failure, err)
 				}
 				// A lost reply and failed lookup can leave the slot empty.
 				// Let Xray decide whether the replacement can be added.
-				lostRemoval = failure
+				lostRemoval, removeErr = failure, err
 			}
 		}
 	}
@@ -316,7 +333,10 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 			inbound.markUncertain(peer)
 		}
 		if lostRemoval != nil {
-			return backend.UserRemovalError(errors.Join(lostRemoval, err).Error())
+			return removalError(errors.Join(lostRemoval, err), removeErr, err)
+		}
+		if xrayUnreachable(err) {
+			return backend.RetryLater(err)
 		}
 		return err
 	}
@@ -433,7 +453,7 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 	inbounds := x.config.InboundConfigs
 
 	var errMessage strings.Builder
-	var grantFailed, removalFailed bool
+	var grantFailed, removalFailed, unreachable bool
 	var deadline time.Time
 
 	userInbounds := user.GetInbounds()
@@ -455,7 +475,11 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 			continue
 		}
 		if err := x.applyChange(ctx, inbound, user.GetEmail(), account, &deadline); err != nil && ctx.Err() == nil {
-			if _, ok := err.(backend.UserRemovalError); !isActive || ok {
+			// Keep going through this user's inbounds, so each failed
+			// revocation still leaves its restart marker.
+			if backend.IsRetryLater(err) {
+				unreachable = true
+			} else if _, ok := err.(backend.UserRemovalError); !isActive || ok {
 				removalFailed = true
 			} else {
 				grantFailed = true
@@ -466,6 +490,9 @@ func (x *Xray) SyncUser(ctx context.Context, user *common.User) error {
 
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if unreachable {
+		return backend.RetryLater(errors.New("xray unreachable, failed to sync user:" + errMessage.String()))
 	}
 	if grantFailed {
 		return errors.New("failed to add user:" + errMessage.String())
@@ -556,14 +583,19 @@ func (x *Xray) UpdateUsers(ctx context.Context, users []*common.User) error {
 
 	inboundByTag, updates := x.config.buildInboundUpdates(users)
 	var errMessage strings.Builder
+	unreachable := false
+	record := func(err error) {
+		if err != nil && ctx.Err() == nil {
+			unreachable = unreachable || backend.IsRetryLater(err)
+			errMessage.WriteString("\n" + err.Error())
+		}
+	}
 
 	var deadline time.Time
 	for tag, update := range updates {
 		inbound := inboundByTag[tag]
 		for email := range update.removeEmailSet {
-			if err := x.applyChange(ctx, inbound, email, nil, &deadline); err != nil && ctx.Err() == nil {
-				errMessage.WriteString("\n" + err.Error())
-			}
+			record(x.applyChange(ctx, inbound, email, nil, &deadline))
 		}
 	}
 	for tag, update := range updates {
@@ -572,9 +604,7 @@ func (x *Xray) UpdateUsers(ctx context.Context, users []*common.User) error {
 			errMessage.WriteString("\n" + err.Error())
 		}
 		for _, account := range inbound.changedAccounts(update.accounts) {
-			if err := x.applyChange(ctx, inbound, account.GetEmail(), account, &deadline); err != nil && ctx.Err() == nil {
-				errMessage.WriteString("\n" + err.Error())
-			}
+			record(x.applyChange(ctx, inbound, account.GetEmail(), account, &deadline))
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -582,7 +612,11 @@ func (x *Xray) UpdateUsers(ctx context.Context, users []*common.User) error {
 	}
 
 	if errMessage.String() != "" {
-		return errors.New("failed to update users:" + errMessage.String())
+		err := errors.New("failed to update users:" + errMessage.String())
+		if unreachable {
+			return backend.RetryLater(err)
+		}
+		return err
 	}
 
 	return nil
