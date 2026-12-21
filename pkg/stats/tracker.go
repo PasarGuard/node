@@ -41,6 +41,10 @@ type Tracker struct {
 	retired map[owner]delta // one outstanding balance per former owner and key
 	// oversized holds keys already logged for a balance too large for any reply.
 	oversized map[string]struct{}
+	// Balances a limited reset left pending. The next limited reply offers
+	// them first, so a steady stream of new balances cannot starve them.
+	carriedRetired map[owner]struct{}
+	carried        map[string]struct{}
 
 	mu sync.RWMutex
 }
@@ -202,7 +206,7 @@ func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit i
 	// Balances left out of the reply. Allocated only once the limit is hit.
 	var skippedRetired map[owner]struct{}
 	var skipped map[string]struct{}
-	for id, pending := range st.retired {
+	addRetired := func(id owner, pending delta) {
 		start := len(response.Stats)
 		response.Stats = appendDeltaStats(response.Stats, id.email, id.key, pending.rx, pending.tx)
 		if !fits(start, id.key) {
@@ -212,7 +216,7 @@ func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit i
 			skippedRetired[id] = struct{}{}
 		}
 	}
-	for key, entry := range st.stats {
+	addActive := func(key string, entry *Entry) {
 		start := len(response.Stats)
 		response.Stats = appendDeltaStats(response.Stats, entry.Email, key, entry.CurrentRx-entry.BaseRx, entry.CurrentTx-entry.BaseTx)
 		if !fits(start, key) {
@@ -220,6 +224,27 @@ func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit i
 				skipped = make(map[string]struct{})
 			}
 			skipped[key] = struct{}{}
+		}
+	}
+	// Balances left pending by the last limited reset go first.
+	for id := range st.carriedRetired {
+		if pending, ok := st.retired[id]; ok {
+			addRetired(id, pending)
+		}
+	}
+	for key := range st.carried {
+		if entry, ok := st.stats[key]; ok {
+			addActive(key, entry)
+		}
+	}
+	for id, pending := range st.retired {
+		if _, done := st.carriedRetired[id]; !done {
+			addRetired(id, pending)
+		}
+	}
+	for key, entry := range st.stats {
+		if _, done := st.carried[key]; !done {
+			addActive(key, entry)
 		}
 	}
 	if reset {
@@ -234,6 +259,7 @@ func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit i
 		if len(st.retired) == 0 {
 			st.retired = nil
 		}
+		st.carriedRetired, st.carried = skippedRetired, skipped
 		for key, entry := range st.stats {
 			if _, keep := skipped[key]; keep {
 				continue
@@ -407,6 +433,7 @@ func (st *Tracker) ClearAllStats() {
 	st.stats = make(map[string]*Entry)
 	st.retired = nil
 	st.oversized = nil
+	st.carriedRetired, st.carried = nil, nil
 }
 
 // CleanupDeletedEntries removes deleted peers once their remaining delta is fully accounted.

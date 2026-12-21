@@ -2,6 +2,7 @@ package stats
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -677,5 +678,33 @@ func TestUsersStatsResetDrainsOverGRPCLimit(t *testing.T) {
 	}
 	if polls < 2 || retired != 64 || current != 64 {
 		t.Fatalf("polls=%d retired=%d current=%d", polls, retired, current)
+	}
+}
+
+// A balance a limited reset leaves pending is offered first on the next
+// poll, so new former-owner balances arriving every poll cannot starve it.
+func TestLimitedResetDeliversCarriedBalanceFirst(t *testing.T) {
+	st := New()
+	updateSample(st, "key", "alice", 7, 0, "")
+	only := New()
+	updateSample(only, "key", "alice", 7, 0, "")
+	limit := proto.Size(only.GetUsersStats(t.Context(), false))
+	delivered := false
+	for i := range 4 {
+		// A same-sized former-owner balance appears before every poll.
+		key, name := fmt.Sprintf("r%02d", i), fmt.Sprintf("rxx%02d", i)
+		updateSample(st, key, name, 7, 0, "")
+		st.SetOwner(key, "other")
+		reply, err := st.GetUsersStatsLimited(t.Context(), true, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(reply.Stats) != 1 || proto.Size(reply) > limit {
+			t.Fatalf("poll %d: reply %v", i, reply.Stats)
+		}
+		delivered = delivered || reply.Stats[0].Name == "alice"
+	}
+	if !delivered {
+		t.Fatal("active balance starved behind new former-owner balances")
 	}
 }
