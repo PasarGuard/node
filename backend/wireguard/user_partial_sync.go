@@ -153,6 +153,7 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	if err != nil {
 		return err
 	}
+	reductions := coveredReductions(existingSubset, desiredPeers)
 
 	var syncErr error
 	var blocked []string
@@ -215,21 +216,11 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 		// Keep the live peer and its counters until a retry can establish
 		// the ownership boundary. A rotation by either owner must wait too.
 		var pending []string
-		var narrowed []*PeerInfo
 		for key, next := range desiredPeers {
 			if current := existingSubset[key]; current != nil && current.Email != next.Email {
-				// Ownership waits, but access cannot: a reassignment that only
-				// narrows the key's networks is enforced now, still under the
-				// current owner, whose counters it leaves untouched.
-				if ctx.Err() == nil && allowedIPsCovered(current, next) && !sameAllowedIPs(current, next) {
-					narrowed = append(narrowed, &PeerInfo{Email: current.Email, PublicKey: current.PublicKey, AllowedIPs: next.AllowedIPNets})
-				}
 				delete(touchedEmails, current.Email)
 				pending = append(pending, key)
 			}
-		}
-		if err := wg.narrowDeferredPeers(narrowed); err != nil {
-			return err
 		}
 		if len(pending) > 0 {
 			for key, next := range desiredPeers {
@@ -254,6 +245,22 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 			return err
 		}
 	}
+	// Ownership can wait, but access cannot: a deferred change that only
+	// narrows a key's networks is enforced now, still under its current
+	// owner, whose counters it leaves untouched. A key the rebuilt diff still
+	// removes, or one disabled above, is already restricted further.
+	var narrowed []*PeerInfo
+	for key, peer := range reductions {
+		if desiredPeers[key] != nil || existingSubset[key] != nil {
+			continue
+		}
+		if _, pending := wg.pendingCounters[peer.PublicKey]; !pending {
+			narrowed = append(narrowed, peer)
+		}
+	}
+	if err := wg.narrowDeferredPeers(narrowed); err != nil {
+		return err
+	}
 	if err := wg.reinstallMissingPeers(diff, missing); err != nil {
 		return err
 	}
@@ -263,7 +270,26 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	return syncErr
 }
 
-// narrowDeferredPeers replaces the allowed IPs of peers whose transfer is
+// coveredReductions lists, under their current owner, the requested changes
+// that only drop some of an existing key's networks. A network that shrinks
+// rather than disappears is left out: writing it could take an exact prefix
+// from another peer whose own change is deferred.
+func coveredReductions(existing map[string]*PeerInfo, desired map[string]*DesiredPeer) map[string]*PeerInfo {
+	var out map[string]*PeerInfo
+	for key, next := range desired {
+		current := existing[key]
+		if current == nil || len(next.AllowedIPNets) == 0 || len(next.AllowedIPNets) >= len(current.AllowedIPs) || !heldExactly(current, next) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]*PeerInfo)
+		}
+		out[key] = &PeerInfo{Email: current.Email, PublicKey: current.PublicKey, AllowedIPs: next.AllowedIPNets}
+	}
+	return out
+}
+
+// narrowDeferredPeers replaces the allowed IPs of peers whose change is
 // deferred and records them, so restoring the broader policy later is not
 // mistaken for a no-op. UpdateOnly prevents resurrecting an absent peer.
 func (wg *WireGuard) narrowDeferredPeers(peers []*PeerInfo) error {
@@ -573,10 +599,9 @@ func deferPeerChanges(existing map[string]*PeerInfo, desired map[string]*Desired
 	}
 }
 
-func sameAllowedIPs(current *PeerInfo, next *DesiredPeer) bool {
-	if len(current.AllowedIPs) != len(next.AllowedIPNets) {
-		return false
-	}
+// heldExactly reports whether the key already holds every requested network
+// as an exact prefix.
+func heldExactly(current *PeerInfo, next *DesiredPeer) bool {
 	have := make(map[string]struct{}, len(current.AllowedIPs))
 	for i := range current.AllowedIPs {
 		have[current.AllowedIPs[i].String()] = struct{}{}

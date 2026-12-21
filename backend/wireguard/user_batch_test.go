@@ -664,3 +664,47 @@ func TestDeferredTransferEnforcesNarrowerPolicy(t *testing.T) {
 		t.Fatalf("restored policy not written: %v", written)
 	}
 }
+
+// Cancellation defers a coupled swap whose other half widens a key. The
+// half that only narrows must still be enforced.
+func TestCanceledCoupledSwapEnforcesNarrowerHalf(t *testing.T) {
+	k := newCounterKernel()
+	wg := newCounterTestWG(t, k)
+	k1, k2 := mustGeneratePublicKey(t), mustGeneratePublicKey(t)
+	alice := counterTestUser("alice", k1, "10.74.0.2/32")
+	alice.Proxies.Wireguard.PeerIps = append(alice.Proxies.Wireguard.PeerIps, "10.74.0.5/32")
+	if err := wg.UpdateUsers(t.Context(), []*common.User{alice, counterTestUser("bob", k2, "10.74.0.3/32")}); err != nil {
+		t.Fatal(err)
+	}
+	p1, _ := wgtypes.ParseKey(k1)
+	p2, _ := wgtypes.ParseKey(k2)
+	written := map[wgtypes.Key][]net.IPNet{}
+	wg.manager.client = &fakeWGClient{deviceFn: k.Device, configureDeviceFn: func(s string, c wgtypes.Config) error {
+		for _, peer := range c.Peers {
+			if !peer.Remove {
+				written[peer.PublicKey] = peer.AllowedIPs
+			}
+		}
+		return k.ConfigureDevice(s, c)
+	}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	widened := counterTestUser("alice", k2, "10.74.0.3/32")
+	widened.Proxies.Wireguard.PeerIps = append(widened.Proxies.Wireguard.PeerIps, "10.74.0.4/32")
+	err := wg.UpdateUsers(ctx, []*common.User{counterTestUser("bob", k1, "10.74.0.2/32"), widened})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v", err)
+	}
+	if got := written[p1]; len(got) != 1 || got[0].String() != "10.74.0.2/32" {
+		t.Fatalf("narrower half not enforced: %v", written)
+	}
+	if _, ok := written[p2]; ok {
+		t.Fatalf("widening must wait: %v", written)
+	}
+	if peer := wg.peerStore.GetByEmail("alice"); peer == nil || peer.PublicKey != p1 || len(peer.AllowedIPs) != 1 {
+		t.Fatalf("alice must keep her key with the narrowed policy: %+v", peer)
+	}
+	if peer := wg.peerStore.GetByEmail("bob"); peer == nil || peer.PublicKey != p2 {
+		t.Fatalf("bob must keep his key: %+v", peer)
+	}
+}
