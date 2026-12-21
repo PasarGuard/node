@@ -771,12 +771,18 @@ func TestFailedNarrowingRecordsWhatTheDeviceShows(t *testing.T) {
 		if err := wg.UpdateUsers(ctx, []*common.User{counterTestUser("bob", k1, "10.74.0.2/32"), widened}); !errors.Is(err, writeErr) {
 			t.Fatalf("write failure must be reported: %v", err)
 		}
-		want := 2
+		want := map[string]struct{}{"10.74.0.2/32": {}, "10.74.0.5/32": {}}
 		if applied {
-			want = 1
+			want = map[string]struct{}{"10.74.0.2/32": {}}
 		}
-		if peer := wg.peerStore.GetByEmail("alice"); peer == nil || peer.PublicKey != p1 || len(peer.AllowedIPs) != want {
+		peer := wg.peerStore.GetByEmail("alice")
+		if peer == nil || peer.PublicKey != p1 || len(peer.AllowedIPs) != len(want) {
 			t.Fatalf("applied=%v: recorded %+v", applied, peer)
+		}
+		for _, ipNet := range peer.AllowedIPs {
+			if _, ok := want[ipNet.String()]; !ok {
+				t.Fatalf("applied=%v: recorded unexpected prefix %s in %+v", applied, ipNet.String(), peer.AllowedIPs)
+			}
 		}
 	}
 }
