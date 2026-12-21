@@ -734,6 +734,7 @@ func TestDeferredNarrowingCountsDistinctPrefixes(t *testing.T) {
 
 // When the narrowing write fails, record it only if the device shows it applied.
 func TestFailedNarrowingRecordsWhatTheDeviceShows(t *testing.T) {
+	writeErr := errors.New("netlink write failed")
 	for _, applied := range []bool{true, false} {
 		k := newCounterKernel()
 		wg := newCounterTestWG(t, k)
@@ -751,7 +752,7 @@ func TestFailedNarrowingRecordsWhatTheDeviceShows(t *testing.T) {
 					if applied {
 						live[p1] = peer.AllowedIPs
 					}
-					return errors.New("netlink write failed")
+					return writeErr
 				}
 			}
 			return k.ConfigureDevice(s, c)
@@ -766,8 +767,9 @@ func TestFailedNarrowingRecordsWhatTheDeviceShows(t *testing.T) {
 		cancel()
 		widened := counterTestUser("alice", k2, "10.74.0.3/32")
 		widened.Proxies.Wireguard.PeerIps = append(widened.Proxies.Wireguard.PeerIps, "10.74.0.4/32")
-		if err := wg.UpdateUsers(ctx, []*common.User{counterTestUser("bob", k1, "10.74.0.2/32"), widened}); err == nil {
-			t.Fatal("write failure must be reported")
+		// The request is canceled, so only the write error proves it propagated.
+		if err := wg.UpdateUsers(ctx, []*common.User{counterTestUser("bob", k1, "10.74.0.2/32"), widened}); !errors.Is(err, writeErr) {
+			t.Fatalf("write failure must be reported: %v", err)
 		}
 		want := 2
 		if applied {
