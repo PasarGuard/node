@@ -374,7 +374,7 @@ func (wg *WireGuard) retirePendingPeer(key wgtypes.Key) {
 	}
 }
 
-// A successful device dump also resolves removals whose acknowledgments
+// Two agreeing device dumps also resolve removals whose acknowledgments
 // were lost. A failed or canceled read must leave all pending keys intact.
 func (wg *WireGuard) refreshPendingCounters(ctx context.Context) error {
 	wg.mu.RLock()
@@ -394,12 +394,31 @@ func (wg *WireGuard) refreshPendingCounters(ctx context.Context) error {
 	}
 	present := make(map[wgtypes.Key]struct{}, len(wg.pendingCounters))
 	samples := make([]stats.Sample, 0, len(wg.pendingCounters))
-	for i := range device.Peers {
-		p := &device.Peers[i]
-		if email, ok := wg.pendingCounters[p.PublicKey]; ok {
-			present[p.PublicKey] = struct{}{}
-			samples = append(samples, stats.Sample{PublicKey: peerKeyString(p.PublicKey), Email: email, Rx: p.ReceiveBytes, Tx: p.TransmitBytes})
+	collect := func(device *wgtypes.Device) {
+		for i := range device.Peers {
+			p := &device.Peers[i]
+			if _, seen := present[p.PublicKey]; seen {
+				continue
+			}
+			if email, ok := wg.pendingCounters[p.PublicKey]; ok {
+				present[p.PublicKey] = struct{}{}
+				samples = append(samples, stats.Sample{PublicKey: peerKeyString(p.PublicKey), Email: email, Rx: p.ReceiveBytes, Tx: p.TransmitBytes})
+			}
 		}
+	}
+	collect(device)
+	if len(present) < len(wg.pendingCounters) {
+		// A dump can omit a live peer. Retire a key only when a second dump
+		// agrees; one it shows stays pending and is removed next.
+		device, err = manager.GetDevice()
+		if err != nil {
+			wg.logStatsDeviceReadError(err)
+			return backend.RetryLater(fmt.Errorf("wireguard pending peer absence unconfirmed: %w", err))
+		}
+		if device == nil {
+			return backend.RetryLater(errors.New("wireguard device unavailable"))
+		}
+		collect(device)
 	}
 	if err := ctx.Err(); err != nil {
 		return backend.RetryLater(err)
