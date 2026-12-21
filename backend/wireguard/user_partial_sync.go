@@ -193,12 +193,27 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	// should receive the next delta even when the kernel config is unchanged.
 	sampled := true
 	var missing map[wgtypes.Key]struct{}
-	if len(diff.RemoveKeys) > 0 || transferred {
-		only := make(map[wgtypes.Key]struct{}, len(diff.RemoveKeys))
+	// An unverified key kept by this request is rewritten with a full config,
+	// which re-creates it if the kernel lost it. Sample it first so a
+	// confirmed absence restarts its counter from zero.
+	var rewrite map[wgtypes.Key]struct{}
+	for key, peer := range existingSubset {
+		if _, unverified := wg.unverifiedPeers[peer.PublicKey]; unverified && desiredPeers[key] != nil {
+			if rewrite == nil {
+				rewrite = make(map[wgtypes.Key]struct{})
+			}
+			rewrite[peer.PublicKey] = struct{}{}
+		}
+	}
+	if len(diff.RemoveKeys) > 0 || transferred || len(rewrite) > 0 {
+		only := make(map[wgtypes.Key]struct{}, len(diff.RemoveKeys)+len(rewrite))
 		for key, peer := range existingSubset {
 			if next := desiredPeers[key]; next == nil || next.Email != peer.Email {
 				only[peer.PublicKey] = struct{}{}
 			}
+		}
+		for key := range rewrite {
+			only[key] = struct{}{}
 		}
 		sampleCtx := context.WithoutCancel(ctx)
 		sampled, missing = wg.sampleMissingPeersLocked(sampleCtx, true, only)
@@ -264,6 +279,15 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	}
 	if err := wg.reinstallMissingPeers(diff, missing); err != nil {
 		return err
+	}
+	if !sampled {
+		// Without a sample, re-creating a lost key would lose its counter
+		// reset. Update it only if present; it stays unverified for a retry.
+		for i := range diff.PeerConfigs {
+			if _, ok := rewrite[diff.PeerConfigs[i].PublicKey]; ok && !diff.PeerConfigs[i].Remove {
+				diff.PeerConfigs[i].UpdateOnly = true
+			}
+		}
 	}
 	if err := wg.applyPartialDiff(diff); err != nil {
 		return err
@@ -567,9 +591,10 @@ func (wg *WireGuard) applyPartialDiff(diff *SyncDiff) error {
 	if err := wg.applyPeerConfigs(diff.PeerConfigs); err != nil {
 		return err
 	}
-	// Every unverified key this diff rewrote or removed now matches its record.
+	// Every unverified key this diff removed or fully rewrote now matches its
+	// record. An update-only write may have hit a missing peer.
 	for _, config := range diff.PeerConfigs {
-		if config.Remove || config.ReplaceAllowedIPs {
+		if config.Remove || (config.ReplaceAllowedIPs && !config.UpdateOnly) {
 			delete(wg.unverifiedPeers, config.PublicKey)
 		}
 	}

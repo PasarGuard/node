@@ -867,3 +867,75 @@ func TestFailedNarrowingReplayRewritesPredecessor(t *testing.T) {
 		}
 	}
 }
+
+// Rewriting an unverified key the kernel lost re-creates it with zero
+// counters. The key is sampled first, so its traffic counts from zero while
+// its pending balance is kept; without a sample it is only updated in place
+// and stays unverified until a sample succeeds.
+func TestUnverifiedPeerRecreatedCountsFromZero(t *testing.T) {
+	for _, readFails := range []bool{false, true} {
+		wg, k, key, bob := batchFixture(t)
+		parsed, err := wgtypes.ParseKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k.move(t, key, 100)
+		wg.updateConnectedPeers(t.Context())
+		if err := k.ConfigureDevice(wg.config.InterfaceName, wgtypes.Config{Peers: []wgtypes.PeerConfig{{PublicKey: parsed, Remove: true}}}); err != nil {
+			t.Fatal(err)
+		}
+		wg.unverifiedPeers = map[wgtypes.Key]struct{}{parsed: {}}
+		users := []*common.User{counterTestUser("alice", key, "10.74.0.2/32"), counterTestUser("bob", bob, "10.74.0.3/32")}
+
+		if readFails {
+			wg.manager.client = &fakeWGClient{
+				deviceFn: func(string) (*wgtypes.Device, error) { return nil, errors.New("read unavailable") },
+				// Like the kernel, an update-only config skips a missing peer.
+				configureDeviceFn: func(name string, cfg wgtypes.Config) error {
+					peers := cfg.Peers[:0:0]
+					k.mu.Lock()
+					for _, p := range cfg.Peers {
+						if _, exists := k.peers[p.PublicKey]; p.UpdateOnly && !exists {
+							continue
+						}
+						peers = append(peers, p)
+					}
+					k.mu.Unlock()
+					cfg.Peers = peers
+					return k.ConfigureDevice(name, cfg)
+				},
+			}
+			if err := wg.UpdateUsers(t.Context(), users); err != nil {
+				t.Fatal(err)
+			}
+			if _, recreated := k.peers[parsed]; recreated {
+				t.Fatal("unsampled rewrite re-created a lost peer")
+			}
+			if _, still := wg.unverifiedPeers[parsed]; !still {
+				t.Fatal("update-only rewrite cleared the unverified mark")
+			}
+			wg.manager.client = k
+		}
+		if err := wg.UpdateUsers(t.Context(), users); err != nil {
+			t.Fatal(err)
+		}
+		if _, recreated := k.peers[parsed]; !recreated {
+			t.Fatalf("readFails=%v: lost unverified peer was not re-created", readFails)
+		}
+		if len(wg.unverifiedPeers) != 0 {
+			t.Fatalf("readFails=%v: key still unverified", readFails)
+		}
+		// Past the old counter, so only a counter reset counts it correctly.
+		k.move(t, key, 150)
+		wg.updateConnectedPeers(t.Context())
+		got := map[string]int64{}
+		for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {
+			if s.Type == "uplink" {
+				got[s.Name] += s.Value
+			}
+		}
+		if got["alice"] != 250 {
+			t.Fatalf("readFails=%v: traffic after re-creation: %v", readFails, got)
+		}
+	}
+}
