@@ -708,3 +708,73 @@ func TestCanceledCoupledSwapEnforcesNarrowerHalf(t *testing.T) {
 		t.Fatalf("bob must keep his key: %+v", peer)
 	}
 }
+
+// A request that lists a kept prefix twice is still a narrowing.
+func TestDeferredNarrowingCountsDistinctPrefixes(t *testing.T) {
+	k := newCounterKernel()
+	wg := newCounterTestWG(t, k)
+	key := mustGeneratePublicKey(t)
+	alice := counterTestUser("alice", key, "10.74.0.2/32")
+	alice.Proxies.Wireguard.PeerIps = append(alice.Proxies.Wireguard.PeerIps, "10.74.0.5/32")
+	if err := wg.UpdateUsers(t.Context(), []*common.User{alice}); err != nil {
+		t.Fatal(err)
+	}
+	wg.manager.client = &fakeWGClient{configureDeviceFn: k.ConfigureDevice, deviceFn: func(string) (*wgtypes.Device, error) {
+		return nil, errors.New("device unavailable")
+	}}
+	carol := counterTestUser("carol", key, "10.74.0.2/32")
+	carol.Proxies.Wireguard.PeerIps = append(carol.Proxies.Wireguard.PeerIps, "10.74.0.2/32")
+	if err := wg.UpdateUsers(t.Context(), []*common.User{{Email: "alice"}, carol}); !backend.IsRetryLater(err) {
+		t.Fatalf("transfer must be deferred: %v", err)
+	}
+	if peer := wg.peerStore.GetByEmail("alice"); peer == nil || len(peer.AllowedIPs) == 0 || peer.AllowedIPs[len(peer.AllowedIPs)-1].String() != "10.74.0.2/32" {
+		t.Fatalf("duplicate prefix hid the narrowing: %+v", peer)
+	}
+}
+
+// When the narrowing write fails, record it only if the device shows it applied.
+func TestFailedNarrowingRecordsWhatTheDeviceShows(t *testing.T) {
+	for _, applied := range []bool{true, false} {
+		k := newCounterKernel()
+		wg := newCounterTestWG(t, k)
+		k1, k2 := mustGeneratePublicKey(t), mustGeneratePublicKey(t)
+		alice := counterTestUser("alice", k1, "10.74.0.2/32")
+		alice.Proxies.Wireguard.PeerIps = append(alice.Proxies.Wireguard.PeerIps, "10.74.0.5/32")
+		if err := wg.UpdateUsers(t.Context(), []*common.User{alice, counterTestUser("bob", k2, "10.74.0.3/32")}); err != nil {
+			t.Fatal(err)
+		}
+		p1, _ := wgtypes.ParseKey(k1)
+		live := map[wgtypes.Key][]net.IPNet{p1: {{IP: net.IPv4(10, 74, 0, 2).To4(), Mask: net.CIDRMask(32, 32)}, {IP: net.IPv4(10, 74, 0, 5).To4(), Mask: net.CIDRMask(32, 32)}}}
+		wg.manager.client = &fakeWGClient{configureDeviceFn: func(s string, c wgtypes.Config) error {
+			for _, peer := range c.Peers {
+				if peer.PublicKey == p1 && peer.UpdateOnly {
+					if applied {
+						live[p1] = peer.AllowedIPs
+					}
+					return errors.New("netlink write failed")
+				}
+			}
+			return k.ConfigureDevice(s, c)
+		}, deviceFn: func(s string) (*wgtypes.Device, error) {
+			d, err := k.Device(s)
+			for i := range d.Peers {
+				d.Peers[i].AllowedIPs = live[d.Peers[i].PublicKey]
+			}
+			return d, err
+		}}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		widened := counterTestUser("alice", k2, "10.74.0.3/32")
+		widened.Proxies.Wireguard.PeerIps = append(widened.Proxies.Wireguard.PeerIps, "10.74.0.4/32")
+		if err := wg.UpdateUsers(ctx, []*common.User{counterTestUser("bob", k1, "10.74.0.2/32"), widened}); err == nil {
+			t.Fatal("write failure must be reported")
+		}
+		want := 2
+		if applied {
+			want = 1
+		}
+		if peer := wg.peerStore.GetByEmail("alice"); peer == nil || peer.PublicKey != p1 || len(peer.AllowedIPs) != want {
+			t.Fatalf("applied=%v: recorded %+v", applied, peer)
+		}
+	}
+}

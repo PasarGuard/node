@@ -278,7 +278,12 @@ func coveredReductions(existing map[string]*PeerInfo, desired map[string]*Desire
 	var out map[string]*PeerInfo
 	for key, next := range desired {
 		current := existing[key]
-		if current == nil || len(next.AllowedIPNets) == 0 || len(next.AllowedIPNets) >= len(current.AllowedIPs) || !heldExactly(current, next) {
+		if current == nil {
+			continue
+		}
+		// Count distinct prefixes: a request may list one twice.
+		want := len(prefixSet(next.AllowedIPNets))
+		if want == 0 || want >= len(prefixSet(current.AllowedIPs)) || !heldExactly(current, next) {
 			continue
 		}
 		if out == nil {
@@ -302,13 +307,68 @@ func (wg *WireGuard) narrowDeferredPeers(peers []*PeerInfo) error {
 			PublicKey: peer.PublicKey, UpdateOnly: true, ReplaceAllowedIPs: true, AllowedIPs: peer.AllowedIPs,
 		})
 	}
-	if err := wg.applyPeerConfigs(configs); err != nil {
-		return err
+	err := wg.applyPeerConfigs(configs)
+	if err != nil {
+		// wgctrl can split a write and fail after an earlier part applied.
+		// Record only the narrowings the device confirms; the rest keep
+		// their recorded policy, so a retry still writes them.
+		peers = wg.confirmedNarrowings(peers)
 	}
-	wg.ownershipMu.Lock()
-	wg.peerStore.ApplyChanges(nil, peers)
-	wg.ownershipMu.Unlock()
-	return nil
+	if len(peers) > 0 {
+		wg.ownershipMu.Lock()
+		wg.peerStore.ApplyChanges(nil, peers)
+		wg.ownershipMu.Unlock()
+	}
+	return err
+}
+
+// confirmedNarrowings returns the peers whose live allowed IPs already equal
+// the narrowed set. A failed read confirms none.
+func (wg *WireGuard) confirmedNarrowings(peers []*PeerInfo) []*PeerInfo {
+	wg.mu.RLock()
+	manager := wg.manager
+	wg.mu.RUnlock()
+	if manager == nil {
+		return nil
+	}
+	device, err := manager.GetDevice()
+	if err != nil || device == nil {
+		return nil
+	}
+	live := make(map[wgtypes.Key][]net.IPNet, len(device.Peers))
+	for i := range device.Peers {
+		live[device.Peers[i].PublicKey] = device.Peers[i].AllowedIPs
+	}
+	var confirmed []*PeerInfo
+	for _, peer := range peers {
+		got, ok := live[peer.PublicKey]
+		if !ok {
+			continue
+		}
+		want, have := prefixSet(peer.AllowedIPs), prefixSet(got)
+		if len(want) != len(have) {
+			continue
+		}
+		same := true
+		for prefix := range want {
+			if _, ok := have[prefix]; !ok {
+				same = false
+				break
+			}
+		}
+		if same {
+			confirmed = append(confirmed, peer)
+		}
+	}
+	return confirmed
+}
+
+func prefixSet(nets []net.IPNet) map[string]struct{} {
+	set := make(map[string]struct{}, len(nets))
+	for i := range nets {
+		set[nets[i].String()] = struct{}{}
+	}
+	return set
 }
 
 // reinstallMissingPeers adds a full peer config for each upsert whose key the
@@ -602,10 +662,7 @@ func deferPeerChanges(existing map[string]*PeerInfo, desired map[string]*Desired
 // heldExactly reports whether the key already holds every requested network
 // as an exact prefix.
 func heldExactly(current *PeerInfo, next *DesiredPeer) bool {
-	have := make(map[string]struct{}, len(current.AllowedIPs))
-	for i := range current.AllowedIPs {
-		have[current.AllowedIPs[i].String()] = struct{}{}
-	}
+	have := prefixSet(current.AllowedIPs)
 	for i := range next.AllowedIPNets {
 		if _, ok := have[next.AllowedIPNets[i].String()]; !ok {
 			return false
