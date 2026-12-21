@@ -189,6 +189,7 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	// Removing a peer destroys its counters. A transfer changes who
 	// should receive the next delta even when the kernel config is unchanged.
 	sampled := true
+	var missing map[wgtypes.Key]struct{}
 	if len(diff.RemoveKeys) > 0 || transferred {
 		only := make(map[wgtypes.Key]struct{}, len(diff.RemoveKeys))
 		for key, peer := range existingSubset {
@@ -197,9 +198,9 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 			}
 		}
 		sampleCtx := context.WithoutCancel(ctx)
-		sampled = wg.samplePeersLocked(sampleCtx, true, only)
+		sampled, missing = wg.sampleMissingPeersLocked(sampleCtx, true, only)
 		if !sampled && transferred {
-			sampled = wg.samplePeersLocked(sampleCtx, true, only)
+			sampled, missing = wg.sampleMissingPeersLocked(sampleCtx, true, only)
 		}
 	}
 	// On cancellation retain revocations, same-key reductions and transfers.
@@ -242,10 +243,44 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 			return err
 		}
 	}
+	if err := wg.reinstallMissingPeers(diff, missing); err != nil {
+		return err
+	}
 	if err := wg.applyPartialDiff(diff); err != nil {
 		return err
 	}
 	return syncErr
+}
+
+// reinstallMissingPeers adds a full peer config for each upsert whose key the
+// kernel no longer has. An ownership-only change otherwise sends no config,
+// recording the new owner while the peer stays absent.
+func (wg *WireGuard) reinstallMissingPeers(diff *SyncDiff, missing map[wgtypes.Key]struct{}) error {
+	if len(missing) == 0 {
+		return nil
+	}
+	configured := make(map[wgtypes.Key]struct{}, len(diff.PeerConfigs))
+	for _, config := range diff.PeerConfigs {
+		if !config.Remove {
+			configured[config.PublicKey] = struct{}{}
+		}
+	}
+	psk, _ := wg.config.GetPreSharedKey()
+	for _, peer := range diff.UpsertPeers {
+		if _, gone := missing[peer.PublicKey]; !gone {
+			continue
+		}
+		if _, ok := configured[peer.PublicKey]; ok {
+			continue
+		}
+		config, err := buildAddConfigFromPeerInfo(peer, psk)
+		if err != nil {
+			return err
+		}
+		config.ReplaceAllowedIPs = true
+		diff.PeerConfigs = append(diff.PeerConfigs, config)
+	}
+	return nil
 }
 
 // Clear routing and replace the old credential with a random PSK that is

@@ -72,8 +72,15 @@ func peerKeyString(key wgtypes.Key) string {
 // idle without counters, or absent from two consecutive device dumps. Such a key's
 // kernel counters are already gone, so later counts start from zero.
 func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, only map[wgtypes.Key]struct{}) bool {
+	sampled, _ := wg.sampleMissingPeersLocked(ctx, beforeReset, only)
+	return sampled
+}
+
+// sampleMissingPeersLocked is samplePeersLocked that also returns the requested
+// keys confirmed absent from the device, which a transfer must reinstall.
+func (wg *WireGuard) sampleMissingPeersLocked(ctx context.Context, beforeReset bool, only map[wgtypes.Key]struct{}) (bool, map[wgtypes.Key]struct{}) {
 	if ctx.Err() != nil {
-		return false
+		return false, nil
 	}
 	wg.mu.RLock()
 	mgr := wg.manager
@@ -81,17 +88,17 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, on
 	wg.mu.RUnlock()
 
 	if mgr == nil || cfg == nil {
-		return false
+		return false, nil
 	}
 
 	device, err := mgr.GetDevice()
 	if err != nil {
 		wg.logStatsDeviceReadError(err)
-		return false
+		return false, nil
 	}
 
 	if device == nil || (only == nil && len(device.Peers) == 0) {
-		return false
+		return false, nil
 	}
 	activeHandshakeCutoff := time.Now().Add(-onlineActivityThreshold)
 
@@ -100,7 +107,7 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, on
 	if only == nil {
 		for i := range device.Peers {
 			if i&255 == 0 && ctx.Err() != nil {
-				return false
+				return false, nil
 			}
 			last := device.Peers[i].LastHandshakeTime
 			if !last.IsZero() && (beforeReset || !last.Before(activeHandshakeCutoff)) {
@@ -109,7 +116,7 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, on
 		}
 	}
 	if active == 0 || ctx.Err() != nil {
-		return false
+		return false, nil
 	}
 	idle := 0
 	samples := make([]stats.Sample, 0, active)
@@ -119,7 +126,7 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, on
 	}
 	for i := range device.Peers {
 		if i&255 == 0 && ctx.Err() != nil {
-			return false
+			return false, nil
 		}
 		peer := &device.Peers[i]
 		if only != nil {
@@ -171,21 +178,21 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, on
 
 	// Publish the whole batch or none of it.
 	if ctx.Err() != nil {
-		return false
+		return false, nil
 	}
 	wg.statsTracker.UpdateStatsBatch(samples)
 	if only == nil {
-		return true
+		return true, nil
 	}
 	if len(samples)+idle+len(missing) != len(only) {
-		return false
+		return false, nil
 	}
 	if len(missing) > 0 {
 		// A dump can omit a live peer. Trust its absence only when a
 		// second dump agrees, then count a re-added key from zero while
 		// keeping its pending traffic.
 		if !wg.confirmPeersAbsent(mgr, missing) || ctx.Err() != nil {
-			return false
+			return false, nil
 		}
 		absent := make([]string, 0, len(missing))
 		for key := range missing {
@@ -193,7 +200,7 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, on
 		}
 		wg.statsTracker.MarkCounterReset(absent)
 	}
-	return true
+	return true, missing
 }
 
 // confirmPeersAbsent reports whether a fresh device dump also lacks every key.
