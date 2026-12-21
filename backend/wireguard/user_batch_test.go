@@ -574,3 +574,46 @@ func TestPendingCleanupConfirmsAbsenceWithSecondDump(t *testing.T) {
 		})
 	}
 }
+
+// The kernel applies a batch in order and stops at the first entry it
+// rejects. What it applied before that must be recorded, so restoring the
+// old state later is not mistaken for a no-op.
+func TestBatchWriteFailureRecordsAppliedPrefix(t *testing.T) {
+	wg, k, a, b := batchFixture(t)
+	rotated := mustGeneratePublicKey(t)
+	wg.manager.client = &fakeWGClient{deviceFn: k.Device, configureDeviceFn: func(s string, c wgtypes.Config) error {
+		for i, peer := range c.Peers {
+			if peer.PublicKey.String() == b {
+				c.Peers = c.Peers[:i]
+				_ = k.ConfigureDevice(s, c)
+				return errors.New("bob rejected")
+			}
+		}
+		return k.ConfigureDevice(s, c)
+	}}
+
+	err := wg.SyncUserBatch(t.Context(), []*common.User{counterTestUser("alice", rotated, "10.74.0.2/32"), {Email: "bob"}})
+	if err == nil || backend.IsUserSyncError(err) {
+		t.Fatalf("bob's rejection must stop the stream: %v", err)
+	}
+	if peer := wg.peerStore.GetByEmail("alice"); peer == nil || peer.PublicKey.String() != rotated {
+		t.Fatalf("alice's applied rotation was not recorded: %+v", peer)
+	}
+	if peer := wg.peerStore.GetByEmail("bob"); peer == nil || peer.PublicKey.String() != b {
+		t.Fatalf("bob was never removed and must stay recorded: %+v", peer)
+	}
+	oldKey, _ := wgtypes.ParseKey(a)
+	newKey, _ := wgtypes.ParseKey(rotated)
+	if _, ok := k.peers[oldKey]; ok || k.peers[newKey] == nil {
+		t.Fatalf("kernel: old present=%v new present=%v", k.peers[oldKey] != nil, k.peers[newKey] != nil)
+	}
+
+	// Restoring alice's old key must reach the kernel.
+	wg.manager.client = k
+	if err := wg.UpdateUsers(t.Context(), []*common.User{counterTestUser("alice", a, "10.74.0.2/32")}); err != nil {
+		t.Fatal(err)
+	}
+	if k.peers[oldKey] == nil || k.peers[newKey] != nil {
+		t.Fatalf("restore: old present=%v new present=%v", k.peers[oldKey] != nil, k.peers[newKey] != nil)
+	}
+}

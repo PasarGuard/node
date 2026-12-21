@@ -125,13 +125,14 @@ run:
 	if !wg.samplePeersLocked(sampleCtx, true, keys) || sampleCtx.Err() != nil {
 		return 0, nil
 	}
-	err := wg.applyPartialDiff(&diff)
-	// A user-scoped rejection does not identify which removal failed.
-	// Retry individually with fresh counters. Unknown failures are fatal.
-	if backend.IsUserSyncError(err) {
+	// A failed write may still have applied any prefix of the batch, while
+	// none of it is recorded. Retry each user individually: that path reads
+	// the device again and records what already took effect, and a
+	// persistent failure stops the stream at the user that caused it.
+	if err := wg.applyPartialDiff(&diff); err != nil {
 		return 0, nil
 	}
-	return len(keys), err
+	return len(keys), nil
 }
 
 func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*common.User) error {
