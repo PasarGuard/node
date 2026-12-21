@@ -280,17 +280,23 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	if err := wg.reinstallMissingPeers(diff, missing); err != nil {
 		return err
 	}
+	unconfirmed := false
 	if !sampled {
 		// Without a sample, re-creating a lost key would lose its counter
 		// reset. Update it only if present; it stays unverified for a retry.
 		for i := range diff.PeerConfigs {
 			if _, ok := rewrite[diff.PeerConfigs[i].PublicKey]; ok && !diff.PeerConfigs[i].Remove {
 				diff.PeerConfigs[i].UpdateOnly = true
+				unconfirmed = true
 			}
 		}
 	}
 	if err := wg.applyPartialDiff(diff); err != nil {
 		return err
+	}
+	if unconfirmed && syncErr == nil {
+		// The peer may still be missing: ask the panel to retry.
+		return backend.RetryLater(errors.New("wireguard peer restoration unconfirmed: device unreadable"))
 	}
 	return syncErr
 }

@@ -905,8 +905,8 @@ func TestUnverifiedPeerRecreatedCountsFromZero(t *testing.T) {
 					return k.ConfigureDevice(name, cfg)
 				},
 			}
-			if err := wg.UpdateUsers(t.Context(), users); err != nil {
-				t.Fatal(err)
+			if err := wg.UpdateUsers(t.Context(), users); !backend.IsRetryLater(err) {
+				t.Fatalf("unconfirmed restoration reported as %v, want retry later", err)
 			}
 			if _, recreated := k.peers[parsed]; recreated {
 				t.Fatal("unsampled rewrite re-created a lost peer")
