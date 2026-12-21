@@ -3,6 +3,7 @@ package wireguard
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -615,5 +616,51 @@ func TestBatchWriteFailureRecordsAppliedPrefix(t *testing.T) {
 	}
 	if k.peers[oldKey] == nil || k.peers[newKey] != nil {
 		t.Fatalf("restore: old present=%v new present=%v", k.peers[oldKey] != nil, k.peers[newKey] != nil)
+	}
+}
+
+// A transfer deferred for unreadable counters must still enforce a narrower
+// policy for the key, and record it so restoring the old one reaches the kernel.
+func TestDeferredTransferEnforcesNarrowerPolicy(t *testing.T) {
+	k := newCounterKernel()
+	wg := newCounterTestWG(t, k)
+	key := mustGeneratePublicKey(t)
+	alice := counterTestUser("alice", key, "10.74.0.2/32")
+	alice.Proxies.Wireguard.PeerIps = append(alice.Proxies.Wireguard.PeerIps, "10.74.0.5/32")
+	if err := wg.UpdateUsers(t.Context(), []*common.User{alice}); err != nil {
+		t.Fatal(err)
+	}
+	parsed, _ := wgtypes.ParseKey(key)
+	var written [][]net.IPNet
+	wg.manager.client = &fakeWGClient{configureDeviceFn: func(s string, c wgtypes.Config) error {
+		for _, peer := range c.Peers {
+			if peer.PublicKey == parsed && peer.ReplaceAllowedIPs && !peer.Remove {
+				written = append(written, peer.AllowedIPs)
+			}
+		}
+		return k.ConfigureDevice(s, c)
+	}, deviceFn: func(string) (*wgtypes.Device, error) {
+		return nil, errors.New("device unavailable")
+	}}
+
+	err := wg.UpdateUsers(t.Context(), []*common.User{{Email: "alice"}, counterTestUser("carol", key, "10.74.0.2/32")})
+	if !backend.IsRetryLater(err) {
+		t.Fatalf("transfer must be deferred: %v", err)
+	}
+	if len(written) != 1 || len(written[0]) != 1 || written[0][0].String() != "10.74.0.2/32" {
+		t.Fatalf("narrower policy not enforced: %v", written)
+	}
+	peer := wg.peerStore.GetByEmail("alice")
+	if peer == nil || peer.PublicKey != parsed || len(peer.AllowedIPs) != 1 || wg.peerStore.GetByEmail("carol") != nil || k.peers[parsed] == nil {
+		t.Fatalf("deferred owner must keep the key with the narrowed policy: %+v", peer)
+	}
+
+	// Restoring alice's broader policy is a real change, not a no-op.
+	written = nil
+	if err := wg.UpdateUsers(t.Context(), []*common.User{alice}); err != nil {
+		t.Fatal(err)
+	}
+	if len(written) != 1 || len(written[0]) != 2 {
+		t.Fatalf("restored policy not written: %v", written)
 	}
 }

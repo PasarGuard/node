@@ -215,11 +215,21 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 		// Keep the live peer and its counters until a retry can establish
 		// the ownership boundary. A rotation by either owner must wait too.
 		var pending []string
+		var narrowed []*PeerInfo
 		for key, next := range desiredPeers {
 			if current := existingSubset[key]; current != nil && current.Email != next.Email {
+				// Ownership waits, but access cannot: a reassignment that only
+				// narrows the key's networks is enforced now, still under the
+				// current owner, whose counters it leaves untouched.
+				if ctx.Err() == nil && allowedIPsCovered(current, next) && !sameAllowedIPs(current, next) {
+					narrowed = append(narrowed, &PeerInfo{Email: current.Email, PublicKey: current.PublicKey, AllowedIPs: next.AllowedIPNets})
+				}
 				delete(touchedEmails, current.Email)
 				pending = append(pending, key)
 			}
+		}
+		if err := wg.narrowDeferredPeers(narrowed); err != nil {
+			return err
 		}
 		if len(pending) > 0 {
 			for key, next := range desiredPeers {
@@ -251,6 +261,28 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 		return err
 	}
 	return syncErr
+}
+
+// narrowDeferredPeers replaces the allowed IPs of peers whose transfer is
+// deferred and records them, so restoring the broader policy later is not
+// mistaken for a no-op. UpdateOnly prevents resurrecting an absent peer.
+func (wg *WireGuard) narrowDeferredPeers(peers []*PeerInfo) error {
+	if len(peers) == 0 {
+		return nil
+	}
+	configs := make([]wgtypes.PeerConfig, 0, len(peers))
+	for _, peer := range peers {
+		configs = append(configs, wgtypes.PeerConfig{
+			PublicKey: peer.PublicKey, UpdateOnly: true, ReplaceAllowedIPs: true, AllowedIPs: peer.AllowedIPs,
+		})
+	}
+	if err := wg.applyPeerConfigs(configs); err != nil {
+		return err
+	}
+	wg.ownershipMu.Lock()
+	wg.peerStore.ApplyChanges(nil, peers)
+	wg.ownershipMu.Unlock()
+	return nil
 }
 
 // reinstallMissingPeers adds a full peer config for each upsert whose key the
@@ -539,6 +571,22 @@ func deferPeerChanges(existing map[string]*PeerInfo, desired map[string]*Desired
 		keep(key)
 		keep(oldKey[next.Email])
 	}
+}
+
+func sameAllowedIPs(current *PeerInfo, next *DesiredPeer) bool {
+	if len(current.AllowedIPs) != len(next.AllowedIPNets) {
+		return false
+	}
+	have := make(map[string]struct{}, len(current.AllowedIPs))
+	for i := range current.AllowedIPs {
+		have[current.AllowedIPs[i].String()] = struct{}{}
+	}
+	for i := range next.AllowedIPNets {
+		if _, ok := have[next.AllowedIPNets[i].String()]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // Every requested network must fit inside a previously authorized network.
