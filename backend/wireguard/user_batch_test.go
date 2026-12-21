@@ -454,3 +454,41 @@ func TestDeferredRotationPreservesOldPeer(t *testing.T) {
 		}
 	}
 }
+
+// The peer store can list a key the kernel no longer has, after a partial
+// netlink write or an interface recreated outside the node. A successful
+// device dump without the key proves its counters are gone, so a transfer
+// must not wait for a final read that can never happen.
+func TestTransferOfKeyMissingFromKernel(t *testing.T) {
+	wg, k, key, _ := batchFixture(t)
+	k.move(t, key, 42)
+	wg.updateConnectedPeers(t.Context())
+	parsed, err := wgtypes.ParseKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := k.ConfigureDevice(wg.config.InterfaceName, wgtypes.Config{Peers: []wgtypes.PeerConfig{{PublicKey: parsed, Remove: true}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	users := []*common.User{{Email: "alice"}, counterTestUser("carol", key, "10.74.0.4/32")}
+	if err := wg.UpdateUsers(t.Context(), users); err != nil {
+		t.Fatalf("transfer: %v", err)
+	}
+	if peer := wg.peerStore.GetByEmail("carol"); peer == nil || peer.PublicKey != parsed || wg.peerStore.GetByEmail("alice") != nil {
+		t.Fatalf("peers after transfer: %v", wg.peerStore.GetAll())
+	}
+
+	// The re-added peer counts from zero, even past the old counter.
+	k.move(t, key, 50)
+	wg.updateConnectedPeers(t.Context())
+	got := map[string]int64{}
+	for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {
+		if s.Type == "uplink" {
+			got[s.Name] += s.Value
+		}
+	}
+	if got["alice"] != 42 || got["carol"] != 50 {
+		t.Fatalf("traffic after transfer: %v", got)
+	}
+}
