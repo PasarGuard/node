@@ -1035,3 +1035,38 @@ func TestAmbiguousPolicyChangesStayRestrictedAcrossClones(t *testing.T) {
 		t.Fatal("successful retry did not confirm policy")
 	}
 }
+
+// Xray answers the removal of an absent VLESS, VMess, Trojan or Shadowsocks
+// user with "User x not found.". That answer is definite, so the removal
+// from every inbound the user is not on must not cost a second lookup RPC.
+func TestUpdateUsersSkipsLookupForAbsentUsers(t *testing.T) {
+	x, service := newRecordingXray(t)
+	ctx := syncContext(t)
+	service.failRemoves = 1 << 20
+	service.removeErr = errors.New("proxy/vless: User 1.alice not found.")
+
+	if err := x.UpdateUsers(ctx, []*common.User{recordingUser("1.alice", "vless")}); err != nil {
+		t.Fatal(err)
+	}
+	assertOperations(t, service.take(), operations(append(removed(recordingTags...), "vless:add")...))
+	if _, ok := cachedClient(x, "vless", "1.alice"); !ok {
+		t.Fatal("grant was not cached")
+	}
+}
+
+func TestRemovalFoundNoUser(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{status.Error(codes.Unknown, "app/proxyman/command: failed to remove user > proxy/trojan: User 1.alice not found."), true},
+		{status.Error(codes.Unknown, "proxy/masque: user 1.ALICE not found"), true},
+		{status.Error(codes.Unknown, "User 1.bob not found."), false},
+		{status.Error(codes.Unavailable, "User 1.alice not found."), false},
+		{status.Error(codes.Unknown, "remove rejected"), false},
+	} {
+		if got := removalFoundNoUser(tc.err, "1.alice"); got != tc.want {
+			t.Errorf("removalFoundNoUser(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}

@@ -246,6 +246,16 @@ func rpcOutcomeUncertain(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// removalFoundNoUser reports Xray's definite answer that email is not on the
+// inbound ("User x not found." from VLESS, VMess, Trojan and Shadowsocks,
+// "user x not found" from Masque), which needs no confirming lookup.
+func removalFoundNoUser(err error, email string) bool {
+	if status.Code(err) != codes.Unknown {
+		return false
+	}
+	return strings.Contains(strings.ToLower(status.Convert(err).Message()), strings.ToLower("user "+email+" not found"))
+}
+
 // applyUser commits a live change only after Xray accepts it. The caller
 // holds syncMu, so the immutable previous account remains valid across RPCs.
 func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, next api.Account) error {
@@ -269,7 +279,10 @@ func (x *Xray) applyUser(ctx context.Context, inbound *Inbound, email string, ne
 				}
 				return backend.UserRemovalError(failure.Error())
 			}
-			absent, confirmed := x.handler.InboundUserAbsent(ctx, inbound.Tag, email)
+			absent, confirmed := removalFoundNoUser(err, email), true
+			if !absent {
+				absent, confirmed = x.handler.InboundUserAbsent(ctx, inbound.Tag, email)
+			}
 			if !absent {
 				if next == nil || confirmed || !rpcOutcomeUncertain(err) {
 					if !confirmed && rpcOutcomeUncertain(err) {
