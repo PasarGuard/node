@@ -96,6 +96,8 @@ func (wg *WireGuard) syncUsersFull(ctx context.Context, users []*common.User) er
 	for _, peer := range diff.UpsertPeers {
 		wg.statsTracker.SetOwner(peer.PublicKey.String(), peer.Email)
 	}
+	// ReplacePeers rewrote every peer, so no record can be stale.
+	wg.unverifiedPeers = nil
 	removedKeys := wg.peerStore.ReplaceAll(validTargetPeers)
 	for _, key := range removedKeys {
 		wg.statsTracker.RemoveStats(key)

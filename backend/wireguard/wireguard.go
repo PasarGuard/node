@@ -48,6 +48,11 @@ type WireGuard struct {
 	peerStore    *PeerStore
 
 	pendingCounters map[wgtypes.Key]string // revoked keys awaiting final sampling, guarded by syncMu
+	// Keys whose live allowed IPs may differ from their record after a failed
+	// write that could not be read back. Guarded by syncMu. The next diff that
+	// keeps such a key rewrites its full config, so an unchanged replay cannot
+	// be mistaken for a no-op.
+	unverifiedPeers map[wgtypes.Key]struct{}
 
 	// Tickers
 	updateTicker  *time.Ticker

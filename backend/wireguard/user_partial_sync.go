@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 
 	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
@@ -310,9 +311,9 @@ func (wg *WireGuard) narrowDeferredPeers(peers []*PeerInfo) error {
 	err := wg.applyPeerConfigs(configs)
 	if err != nil {
 		// wgctrl can split a write and fail after an earlier part applied.
-		// Record only the narrowings the device confirms; the rest keep
-		// their recorded policy, so a retry still writes them.
-		peers = wg.confirmedNarrowings(peers)
+		// Record what the device shows. A peer it cannot show is marked
+		// unverified, so the next sync keeping it rewrites its config.
+		peers = wg.observedNarrowings(peers)
 	}
 	if len(peers) > 0 {
 		wg.ownershipMu.Lock()
@@ -322,45 +323,35 @@ func (wg *WireGuard) narrowDeferredPeers(peers []*PeerInfo) error {
 	return err
 }
 
-// confirmedNarrowings returns the peers whose live allowed IPs already equal
-// the narrowed set. A failed read confirms none.
-func (wg *WireGuard) confirmedNarrowings(peers []*PeerInfo) []*PeerInfo {
+// observedNarrowings returns the narrowed peers with the allowed IPs the
+// device now shows, whether the write applied fully, partly or not at all.
+// Peers the device cannot show keep their record and are marked unverified.
+func (wg *WireGuard) observedNarrowings(peers []*PeerInfo) []*PeerInfo {
 	wg.mu.RLock()
 	manager := wg.manager
 	wg.mu.RUnlock()
-	if manager == nil {
-		return nil
+	var live map[wgtypes.Key][]net.IPNet
+	if manager != nil {
+		if device, err := manager.GetDevice(); err == nil && device != nil {
+			live = make(map[wgtypes.Key][]net.IPNet, len(device.Peers))
+			for i := range device.Peers {
+				live[device.Peers[i].PublicKey] = device.Peers[i].AllowedIPs
+			}
+		}
 	}
-	device, err := manager.GetDevice()
-	if err != nil || device == nil {
-		return nil
-	}
-	live := make(map[wgtypes.Key][]net.IPNet, len(device.Peers))
-	for i := range device.Peers {
-		live[device.Peers[i].PublicKey] = device.Peers[i].AllowedIPs
-	}
-	var confirmed []*PeerInfo
+	var observed []*PeerInfo
 	for _, peer := range peers {
 		got, ok := live[peer.PublicKey]
 		if !ok {
-			continue
-		}
-		want, have := prefixSet(peer.AllowedIPs), prefixSet(got)
-		if len(want) != len(have) {
-			continue
-		}
-		same := true
-		for prefix := range want {
-			if _, ok := have[prefix]; !ok {
-				same = false
-				break
+			if wg.unverifiedPeers == nil {
+				wg.unverifiedPeers = make(map[wgtypes.Key]struct{})
 			}
+			wg.unverifiedPeers[peer.PublicKey] = struct{}{}
+			continue
 		}
-		if same {
-			confirmed = append(confirmed, peer)
-		}
+		observed = append(observed, &PeerInfo{Email: peer.Email, PublicKey: peer.PublicKey, AllowedIPs: slices.Clone(got)})
 	}
-	return confirmed
+	return observed
 }
 
 func prefixSet(nets []net.IPNet) map[string]struct{} {
@@ -575,6 +566,15 @@ func (wg *WireGuard) applyPeerConfigs(configs []wgtypes.PeerConfig) error {
 func (wg *WireGuard) applyPartialDiff(diff *SyncDiff) error {
 	if err := wg.applyPeerConfigs(diff.PeerConfigs); err != nil {
 		return err
+	}
+	// Every unverified key this diff rewrote or removed now matches its record.
+	for _, config := range diff.PeerConfigs {
+		if config.Remove || config.ReplaceAllowedIPs {
+			delete(wg.unverifiedPeers, config.PublicKey)
+		}
+	}
+	if len(wg.unverifiedPeers) == 0 {
+		wg.unverifiedPeers = nil
 	}
 	wg.ownershipMu.Lock()
 	defer wg.ownershipMu.Unlock()

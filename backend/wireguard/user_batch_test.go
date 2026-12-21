@@ -792,3 +792,78 @@ func TestFailedNarrowingRecordsWhatTheDeviceShows(t *testing.T) {
 		}
 	}
 }
+
+// A failed narrowing must not leave a record that hides the device state: a
+// replay of the predecessor's policy has to reach the kernel whether the
+// write cleared the key's networks or the device could not be read back.
+func TestFailedNarrowingReplayRewritesPredecessor(t *testing.T) {
+	writeErr := errors.New("netlink write failed")
+	for _, mode := range []string{"cleared", "unreadable"} {
+		k := newCounterKernel()
+		wg := newCounterTestWG(t, k)
+		k1, k2 := mustGeneratePublicKey(t), mustGeneratePublicKey(t)
+		alice := counterTestUser("alice", k1, "10.74.0.2/32")
+		alice.Proxies.Wireguard.PeerIps = append(alice.Proxies.Wireguard.PeerIps, "10.74.0.5/32")
+		bob := counterTestUser("bob", k2, "10.74.0.3/32")
+		if err := wg.UpdateUsers(t.Context(), []*common.User{alice, bob}); err != nil {
+			t.Fatal(err)
+		}
+		p1, _ := wgtypes.ParseKey(k1)
+		failed := false
+		wg.manager.client = &fakeWGClient{configureDeviceFn: func(s string, c wgtypes.Config) error {
+			for _, peer := range c.Peers {
+				if peer.PublicKey == p1 && peer.UpdateOnly {
+					failed = true
+					return writeErr
+				}
+			}
+			return k.ConfigureDevice(s, c)
+		}, deviceFn: func(s string) (*wgtypes.Device, error) {
+			if failed && mode == "unreadable" {
+				return nil, errors.New("read unavailable")
+			}
+			d, err := k.Device(s)
+			for i := range d.Peers {
+				if failed && d.Peers[i].PublicKey == p1 {
+					d.Peers[i].AllowedIPs = nil
+				}
+			}
+			return d, err
+		}}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		widened := counterTestUser("alice", k2, "10.74.0.3/32")
+		widened.Proxies.Wireguard.PeerIps = append(widened.Proxies.Wireguard.PeerIps, "10.74.0.4/32")
+		if err := wg.UpdateUsers(ctx, []*common.User{counterTestUser("bob", k1, "10.74.0.2/32"), widened}); !errors.Is(err, writeErr) {
+			t.Fatalf("%s: write failure must be reported: %v", mode, err)
+		}
+
+		var rewritten []net.IPNet
+		wg.manager.client = &fakeWGClient{configureDeviceFn: func(s string, c wgtypes.Config) error {
+			for _, peer := range c.Peers {
+				if peer.PublicKey == p1 && !peer.Remove && peer.ReplaceAllowedIPs {
+					rewritten = peer.AllowedIPs
+				}
+			}
+			return k.ConfigureDevice(s, c)
+		}, deviceFn: k.Device}
+		if err := wg.UpdateUsers(t.Context(), []*common.User{alice, bob}); err != nil {
+			t.Fatalf("%s: replay: %v", mode, err)
+		}
+		if got := prefixSet(rewritten); len(got) != 2 || len(rewritten) != 2 {
+			t.Fatalf("%s: replay did not restore the predecessor's networks: %v", mode, rewritten)
+		}
+		for _, prefix := range []string{"10.74.0.2/32", "10.74.0.5/32"} {
+			if _, ok := prefixSet(rewritten)[prefix]; !ok {
+				t.Fatalf("%s: replay wrote %v, missing %s", mode, rewritten, prefix)
+			}
+		}
+		if len(wg.unverifiedPeers) != 0 {
+			t.Fatalf("%s: key still unverified after a successful rewrite", mode)
+		}
+		rewritten = nil
+		if err := wg.UpdateUsers(t.Context(), []*common.User{alice, bob}); err != nil || rewritten != nil {
+			t.Fatalf("%s: verified replay should be a no-op: wrote %v, err %v", mode, rewritten, err)
+		}
+	}
+}

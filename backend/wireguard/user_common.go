@@ -84,8 +84,9 @@ func (wg *WireGuard) buildSyncDiff(
 			}
 		}
 
-		if existing.Email != target.Email || !ipnetsEqual {
-			if !ipnetsEqual {
+		_, unverified := wg.unverifiedPeers[existing.PublicKey]
+		if existing.Email != target.Email || !ipnetsEqual || unverified {
+			if !ipnetsEqual || unverified {
 				config, err := buildAddConfigFromPeerInfo(target, psk)
 				if err != nil {
 					log.Printf("quarantining peer update %s due to config error: %v", target.Email, err)
