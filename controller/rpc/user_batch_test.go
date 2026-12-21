@@ -142,7 +142,7 @@ func TestBatchCancellationDrainsReceivedRevocation(t *testing.T) {
 		var revoked bool
 		err := syncUserBatches(stream, func(got context.Context, users []*common.User) error {
 			if len(users) == 1024 {
-				// Wait until the receiver is blocked sending the remaining user.
+				// The receiver must wait for this apply before reading the next user.
 				synctest.Wait()
 				cancel()
 				return got.Err()
@@ -152,6 +152,35 @@ func TestBatchCancellationDrainsReceivedRevocation(t *testing.T) {
 		})
 		if !revoked || status.Code(err) != codes.Canceled || stream.closed {
 			t.Fatalf("revoked=%v err=%v", revoked, err)
+		}
+	})
+}
+
+func TestBatchByteLimitAndBackpressure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		medium := strings.Repeat("x", userBatchBytes/2)
+		stream := &batchStream{users: []*common.User{
+			{Email: "a", Inbounds: []string{medium}},
+			{Email: "b", Inbounds: []string{medium}},
+			{Email: "large", Inbounds: []string{strings.Repeat("x", userBatchBytes)}},
+			{Email: "last"},
+		}}
+		var seen []string
+		err := syncUserBatches(stream, func(_ context.Context, users []*common.User) error {
+			if len(users) != 1 {
+				t.Fatalf("oversized batch of %d users", len(users))
+			}
+			seen = append(seen, users[0].Email)
+			if users[0].Email == "large" {
+				synctest.Wait()
+				if len(stream.users) != 1 {
+					t.Fatal("receiver read ahead during oversized apply")
+				}
+			}
+			return nil
+		})
+		if err != nil || !stream.closed || strings.Join(seen, ",") != "a,b,large,last" {
+			t.Fatalf("seen=%v err=%v", seen, err)
 		}
 	})
 }

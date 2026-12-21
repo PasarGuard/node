@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
 )
 
@@ -21,6 +22,35 @@ func (wg *WireGuard) syncUsersFull(ctx context.Context, users []*common.User) er
 		return err
 	}
 
+	if err := wg.finishRevokedPeers(context.WithoutCancel(ctx)); err != nil {
+		if !backend.IsRetryLater(err) {
+			return err
+		}
+		// Avoid ReplacePeers until the disabled peers are accounted for.
+		// Still enforce removals and same-owner policy reductions in place.
+		for key, next := range desiredPeers {
+			old := existingByKey[key]
+			if old == nil {
+				delete(desiredPeers, key)
+				continue
+			}
+			if old.Email != next.Email || !allowedIPsCovered(old, next) {
+				delete(existingByKey, key)
+				delete(desiredPeers, key)
+			}
+		}
+		safe, buildErr := wg.buildSyncDiff(existingByKey, desiredPeers)
+		if buildErr != nil {
+			return buildErr
+		}
+		if len(safe.RemoveKeys) > 0 {
+			wg.samplePeersLocked(context.WithoutCancel(ctx), true, nil)
+		}
+		if applyErr := wg.applyPartialDiff(safe); applyErr != nil {
+			return applyErr
+		}
+		return err
+	}
 	if !diff.Changed {
 		return nil
 	}

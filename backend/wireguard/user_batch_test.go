@@ -284,3 +284,52 @@ func TestBatchCancellationStillNarrowsPolicy(t *testing.T) {
 		t.Fatalf("policy not narrowed: %+v", p)
 	}
 }
+
+func TestCanceledExpansionRetainsUnreadCountersWithoutAccess(t *testing.T) {
+	wg, k, key, _ := batchFixture(t)
+	k.move(t, key, 42)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	disabled := false
+	wg.manager.client = &fakeWGClient{
+		deviceFn: func(string) (*wgtypes.Device, error) { return nil, errors.New("read unavailable") },
+		configureDeviceFn: func(name string, cfg wgtypes.Config) error {
+			for _, p := range cfg.Peers {
+				if p.PublicKey.String() == key {
+					disabled = p.UpdateOnly && p.ReplaceAllowedIPs && len(p.AllowedIPs) == 0 && p.PresharedKey != nil && !p.Remove
+				}
+			}
+			return k.ConfigureDevice(name, cfg)
+		},
+	}
+	next := counterTestUser("carol", key, "10.74.0.4/32")
+	err := wg.UpdateUsers(ctx, []*common.User{{Email: "alice"}, next})
+	if err != context.Canceled || !disabled || wg.peerStore.GetByEmail("alice") != nil || wg.peerStore.GetByEmail("carol") != nil {
+		t.Fatalf("disabled=%v peers=%v err=%v", disabled, wg.peerStore.GetAll(), err)
+	}
+	if err := wg.UpdateUsers(t.Context(), []*common.User{next, {Email: "bob"}}); !backend.IsRetryLater(err) {
+		t.Fatalf("key reused before recovery: %v", err)
+	}
+	if wg.peerStore.GetByEmail("bob") != nil || len(k.peers) != 1 {
+		t.Fatal("blocked key reuse prevented an unrelated revocation")
+	}
+	wg.manager.client = k
+	wg.updateConnectedPeers(t.Context())
+	if len(wg.pendingCounters) != 0 || len(k.peers) != 0 {
+		t.Fatal("disabled peer not cleaned up")
+	}
+	if err := wg.SyncUser(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	k.move(t, key, 5)
+	wg.updateConnectedPeers(t.Context())
+	got := map[string]int64{}
+	for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {
+		if s.Type == "uplink" {
+			got[s.Name] += s.Value
+		}
+	}
+	if got["alice"] != 42 || got["carol"] != 5 {
+		t.Fatalf("wrong balances: %v", got)
+	}
+}

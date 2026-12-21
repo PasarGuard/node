@@ -2,9 +2,11 @@ package rpc
 
 import (
 	"context"
+	"errors"
 
 	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
+	statspkg "github.com/pasarguard/node/pkg/stats"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -23,7 +25,13 @@ func (s *Service) GetStats(ctx context.Context, request *common.StatRequest) (*c
 		return nil, err
 	}
 
+	if request.GetType() == common.StatType_UsersStat && request.GetReset_() {
+		ctx = context.WithValue(ctx, statspkg.ResponseLimitKey{}, maxMsgSize)
+	}
 	stats, err := backend.GetStats(ctx, request)
+	if errors.Is(err, statspkg.ErrResponseTooLarge) {
+		return nil, status.Error(codes.ResourceExhausted, err.Error())
+	}
 	if err != nil {
 		err = common.InterceptNotFound(err)
 		return nil, err

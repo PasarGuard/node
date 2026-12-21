@@ -90,6 +90,9 @@ run:
 				break
 			}
 			for key, next := range desired {
+				if _, pending := wg.pendingCounters[next.ParsedKey]; pending {
+					break run
+				}
 				if _, owned := wg.peerStore.emailForKey(key); owned {
 					break run
 				}
@@ -145,8 +148,21 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 		return err
 	}
 
+	var syncErr error
+	var blocked []string
 	transferred := false
 	for key, desired := range desiredPeers {
+		if _, pending := wg.pendingCounters[desired.ParsedKey]; pending && ctx.Err() == nil {
+			if syncErr == nil {
+				syncErr = wg.finishRevokedPeers(ctx)
+				if syncErr != nil && !backend.IsRetryLater(syncErr) {
+					return syncErr
+				}
+			}
+			if syncErr != nil {
+				blocked = append(blocked, key)
+			}
+		}
 		currentOwner, exists := wg.peerStore.emailForKey(key)
 		if !exists || currentOwner == desired.Email {
 			continue
@@ -157,6 +173,9 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 		}
 	}
 
+	if len(blocked) > 0 {
+		deferPeerChanges(existingSubset, desiredPeers, touchedEmails, blocked)
+	}
 	diff, err := wg.buildSyncDiff(existingSubset, desiredPeers)
 	if err != nil {
 		return err
@@ -180,7 +199,6 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	}
 	// On cancellation retain revocations, same-key reductions and transfers.
 	// Filter both sides of skipped grants so a rotation cannot become a deletion.
-	var syncErr error
 	if ctx.Err() != nil {
 		if filterDeferredPeers(existingSubset, desiredPeers, touchedEmails) {
 			syncErr = ctx.Err()
@@ -206,6 +224,13 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 			syncErr = backend.RetryLater(fmt.Errorf("wireguard ownership transfer deferred: final counters unavailable"))
 		}
 	}
+	if !sampled && transferred && ctx.Err() != nil {
+		// Cancellation may have filtered an expanded grant, leaving only
+		// its predecessor's revocation. Disable it without losing counters.
+		if err := wg.disableUnsampledTransfers(existingSubset, desiredPeers, diff.TargetPeers); err != nil {
+			return err
+		}
+	}
 	if syncErr != nil {
 		diff, err = wg.buildSyncDiff(existingSubset, desiredPeers)
 		if err != nil {
@@ -218,21 +243,90 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	return syncErr
 }
 
-func (wg *WireGuard) applyPartialDiff(diff *SyncDiff) error {
-	if len(diff.PeerConfigs) > 0 {
-		wg.mu.RLock()
-		if err := wg.ensureRunningWithManagerLocked(); err != nil {
-			wg.mu.RUnlock()
-			return err
-		}
-		manager := wg.manager
-		wg.mu.RUnlock()
-
-		if err := manager.ApplyPeers(diff.PeerConfigs); err != nil {
-			return fmt.Errorf("failed to apply peer changes: %w", err)
+// Clear routing and replace the old credential with a random PSK that is
+// never distributed. UpdateOnly prevents resurrecting an absent peer.
+func (wg *WireGuard) disableUnsampledTransfers(existingSubset map[string]*PeerInfo, desiredPeers map[string]*DesiredPeer, targets map[string]*PeerInfo) error {
+	var disable SyncDiff
+	for key, peer := range existingSubset {
+		if next := targets[key]; next != nil && next.Email != peer.Email && desiredPeers[key] == nil {
+			psk, err := wgtypes.GenerateKey()
+			if err != nil {
+				return err
+			}
+			disable.PeerConfigs = append(disable.PeerConfigs, wgtypes.PeerConfig{
+				PublicKey: peer.PublicKey, UpdateOnly: true, ReplaceAllowedIPs: true, PresharedKey: &psk,
+			})
+			disable.RemoveKeys = append(disable.RemoveKeys, key)
 		}
 	}
+	if len(disable.RemoveKeys) > 0 {
+		if err := wg.applyPeerConfigs(disable.PeerConfigs); err != nil {
+			return err
+		}
+		if wg.pendingCounters == nil {
+			wg.pendingCounters = make(map[wgtypes.Key]string)
+		}
+		wg.ownershipMu.Lock()
+		wg.peerStore.ApplyChanges(disable.RemoveKeys, nil)
+		for _, key := range disable.RemoveKeys {
+			peer := existingSubset[key]
+			wg.pendingCounters[peer.PublicKey] = peer.Email
+			delete(existingSubset, key)
+		}
+		wg.ownershipMu.Unlock()
+	}
+	return nil
+}
 
+// These peers have no allowed IPs and a discarded PSK. Keep their counters
+// under the original owner until the device can be read, before key reuse.
+func (wg *WireGuard) finishRevokedPeers(ctx context.Context) error {
+	if len(wg.pendingCounters) == 0 {
+		return nil
+	}
+	keys := make(map[wgtypes.Key]struct{}, len(wg.pendingCounters))
+	for key := range wg.pendingCounters {
+		keys[key] = struct{}{}
+	}
+	if !wg.samplePeersLocked(ctx, true, keys) {
+		return backend.RetryLater(fmt.Errorf("wireguard final counters unavailable"))
+	}
+	configs := make([]wgtypes.PeerConfig, 0, len(keys))
+	for key := range keys {
+		configs = append(configs, buildRemoveConfig(key))
+	}
+	if err := wg.applyPeerConfigs(configs); err != nil {
+		return err
+	}
+	for key := range keys {
+		wg.statsTracker.RemoveStats(key.String())
+	}
+	wg.pendingCounters = nil
+	return nil
+}
+
+func (wg *WireGuard) applyPeerConfigs(configs []wgtypes.PeerConfig) error {
+	if len(configs) == 0 {
+		return nil
+	}
+	wg.mu.RLock()
+	if err := wg.ensureRunningWithManagerLocked(); err != nil {
+		wg.mu.RUnlock()
+		return err
+	}
+	manager := wg.manager
+	wg.mu.RUnlock()
+
+	if err := manager.ApplyPeers(configs); err != nil {
+		return fmt.Errorf("failed to apply peer changes: %w", err)
+	}
+	return nil
+}
+
+func (wg *WireGuard) applyPartialDiff(diff *SyncDiff) error {
+	if err := wg.applyPeerConfigs(diff.PeerConfigs); err != nil {
+		return err
+	}
 	wg.ownershipMu.Lock()
 	defer wg.ownershipMu.Unlock()
 	for _, peer := range diff.UpsertPeers {

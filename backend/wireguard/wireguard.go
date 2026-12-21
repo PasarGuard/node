@@ -47,6 +47,8 @@ type WireGuard struct {
 	statsTracker *stats.Tracker
 	peerStore    *PeerStore
 
+	pendingCounters map[wgtypes.Key]string // revoked keys awaiting final sampling, guarded by syncMu
+
 	// Tickers
 	updateTicker  *time.Ticker
 	cleanupTicker *time.Ticker
@@ -280,6 +282,10 @@ func (wg *WireGuard) restartLocked() error {
 	}
 	manager := wg.manager
 	wg.mu.Unlock()
+
+	if err := wg.finishRevokedPeers(context.Background()); err != nil {
+		return err
+	}
 
 	// ReplacePeers destroys every counter: count the traffic since the last stats tick first.
 	wg.samplePeersLocked(context.Background(), true, nil)

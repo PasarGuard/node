@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 )
 
 func updateSample(tracker *Tracker, publicKey, email string, rx, tx int64, endpointIP string) {
@@ -562,5 +564,32 @@ func TestConcurrentOwnerChangesAndCollection(t *testing.T) {
 		default:
 			collect()
 		}
+	}
+}
+
+func TestOversizedResetKeepsRetiredAndCurrentBalances(t *testing.T) {
+	st := New()
+	updateSample(st, "key", "alice", 42, 0, "")
+	st.SetOwner("key", "bob")
+	updateSample(st, "key", "bob", 47, 0, "")
+	updateSample(st, "gone", "carol", 0, 9, "")
+	st.RemoveStats("gone")
+	size := proto.Size(st.GetUsersStats(t.Context(), false))
+	if reply, err := st.GetUsersStatsLimited(t.Context(), true, size-1); err != ErrResponseTooLarge || reply != nil {
+		t.Fatalf("reply=%v err=%v", reply, err)
+	}
+	reply, err := st.GetUsersStatsLimited(t.Context(), true, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, stat := range reply.Stats {
+		got[stat.Name] += stat.Value
+	}
+	if got["alice"] != 42 || got["bob"] != 5 || got["carol"] != 9 {
+		t.Fatalf("balances after retry: %v", got)
+	}
+	if len(st.GetUsersStats(t.Context(), false).Stats) != 0 {
+		t.Fatal("duplicate traffic after reset")
 	}
 }

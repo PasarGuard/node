@@ -2,10 +2,12 @@ package stats
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
 	"github.com/pasarguard/node/common"
+	"google.golang.org/protobuf/proto"
 )
 
 // Entry tracks stats for one user (map key = public key)
@@ -137,7 +139,19 @@ func (st *Tracker) GetStats(_ context.Context, keys []string, reset bool) *commo
 }
 
 // GetUsersStats returns stats for all public keys (all users)
-func (st *Tracker) GetUsersStats(_ context.Context, reset bool) *common.StatResponse {
+func (st *Tracker) GetUsersStats(ctx context.Context, reset bool) *common.StatResponse {
+	response, _ := st.GetUsersStatsLimited(ctx, reset, 0)
+	return response
+}
+
+// ResponseLimitKey carries the transport's maximum encoded reply size in bytes.
+type ResponseLimitKey struct{}
+
+var ErrResponseTooLarge = errors.New("statistics exceed the response size limit, counters were not reset")
+
+// GetUsersStatsLimited checks the complete snapshot before committing any reset.
+// A zero limit leaves non-RPC callers unrestricted.
+func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit int) (*common.StatResponse, error) {
 	if reset {
 		st.mu.Lock()
 		defer st.mu.Unlock()
@@ -153,17 +167,18 @@ func (st *Tracker) GetUsersStats(_ context.Context, reset bool) *common.StatResp
 	for id, pending := range st.retired {
 		response.Stats = appendDeltaStats(response.Stats, id.email, id.key, pending.rx, pending.tx)
 	}
-	if reset {
-		st.retired = nil
-	}
 	for key, entry := range st.stats {
-		rx := entry.CurrentRx - entry.BaseRx
-		tx := entry.CurrentTx - entry.BaseTx
-
-		// Skip zero-delta entries
-		response.Stats = appendDeltaStats(response.Stats, entry.Email, key, rx, tx)
-
-		if reset {
+		response.Stats = appendDeltaStats(response.Stats, entry.Email, key, entry.CurrentRx-entry.BaseRx, entry.CurrentTx-entry.BaseTx)
+	}
+	if limit > 0 && proto.Size(response) > limit {
+		return nil, ErrResponseTooLarge
+	}
+	if reset {
+		if limit > 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		st.retired = nil
+		for key, entry := range st.stats {
 			entry.BaseRx = entry.CurrentRx
 			entry.BaseTx = entry.CurrentTx
 			if entry.IsDeleted {
@@ -171,8 +186,7 @@ func (st *Tracker) GetUsersStats(_ context.Context, reset bool) *common.StatResp
 			}
 		}
 	}
-
-	return response
+	return response, nil
 }
 
 // GetStatsEntries returns stats entries for specific public keys

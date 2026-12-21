@@ -15,6 +15,8 @@ import (
 	"google.golang.org/grpc/credentials"
 )
 
+const maxMsgSize = 64 << 20
+
 type Service struct {
 	common.UnimplementedNodeServiceServer
 	controller.Controller
@@ -34,7 +36,6 @@ func StartGRPCListener(tlsConfig *tls.Config, addr string, cfg *config.Config) (
 
 	// Create the gRPC server with conditional middleware
 	// Set max message size to 64MB to handle large configs and user data
-	const maxMsgSize = 64 * 1024 * 1024 // 64MB
 	opts := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(maxMsgSize),
 		grpc.MaxSendMsgSize(maxMsgSize),

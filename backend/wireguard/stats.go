@@ -41,7 +41,8 @@ func (wg *WireGuard) handleUserStats(ctx context.Context, request *common.StatRe
 }
 
 func (wg *WireGuard) handleUsersStats(ctx context.Context, request *common.StatRequest) (*common.StatResponse, error) {
-	return wg.statsTracker.GetUsersStats(ctx, request.GetReset_()), nil
+	limit, _ := ctx.Value(stats.ResponseLimitKey{}).(int)
+	return wg.statsTracker.GetUsersStatsLimited(ctx, request.GetReset_(), limit)
 }
 
 func (wg *WireGuard) handleInterfaceOutboundStats(name string, reset bool) (*common.StatResponse, error) {

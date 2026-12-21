@@ -51,6 +51,9 @@ func (wg *WireGuard) updateConnectedPeers(ctx context.Context) {
 	wg.syncMu.Lock()
 	defer wg.syncMu.Unlock()
 
+	if err := wg.finishRevokedPeers(ctx); err != nil && ctx.Err() == nil {
+		wg.emitWarningLogf("wireguard final peer accounting pending: %v", err)
+	}
 	wg.samplePeersLocked(ctx, false, nil)
 }
 
@@ -131,6 +134,9 @@ func (wg *WireGuard) samplePeersLocked(ctx context.Context, beforeReset bool, on
 		base64.StdEncoding.Encode(encoded[:], peer.PublicKey[:])
 		peerKey := string(encoded[:])
 		email, ok := wg.peerStore.emailForKey(peerKey)
+		if !ok && only != nil {
+			email, ok = wg.pendingCounters[peer.PublicKey]
+		}
 		if !ok {
 			continue
 		}
