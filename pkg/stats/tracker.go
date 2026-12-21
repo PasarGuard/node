@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/pasarguard/node/common"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -149,7 +150,12 @@ type ResponseLimitKey struct{}
 
 var ErrResponseTooLarge = errors.New("statistics exceed the response size limit, counters were not reset")
 
-// GetUsersStatsLimited checks the complete snapshot before committing any reset.
+// statsField is the wire number of StatResponse.stats, used to size each element.
+var statsField = (&common.StatResponse{}).ProtoReflect().Descriptor().Fields().ByName("stats").Number()
+
+// GetUsersStatsLimited reports the pending balances that fit in limit encoded
+// bytes. A reset commits only the balances in the reply, so the rest stay
+// pending for the next poll instead of blocking every later reset.
 // A zero limit leaves non-RPC callers unrestricted.
 func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit int) (*common.StatResponse, error) {
 	if reset {
@@ -161,24 +167,71 @@ func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit i
 	}
 
 	response := &common.StatResponse{
-		Stats: make([]*common.Stat, 0, len(st.stats)*2),
+		Stats: make([]*common.Stat, 0, (len(st.stats)+len(st.retired))*2),
 	}
 
+	// fits keeps the stats appended after start if the reply stays within
+	// limit. A balance's uplink and downlink are kept or dropped together.
+	size := 0
+	fits := func(start int) bool {
+		if limit <= 0 {
+			return true
+		}
+		n := 0
+		for _, stat := range response.Stats[start:] {
+			n += protowire.SizeTag(statsField) + protowire.SizeBytes(proto.Size(stat))
+		}
+		if size+n > limit {
+			clear(response.Stats[start:])
+			response.Stats = response.Stats[:start]
+			return false
+		}
+		size += n
+		return true
+	}
+	// Balances left out of the reply. Allocated only once the limit is hit.
+	var skippedRetired map[owner]struct{}
+	var skipped map[string]struct{}
 	for id, pending := range st.retired {
+		start := len(response.Stats)
 		response.Stats = appendDeltaStats(response.Stats, id.email, id.key, pending.rx, pending.tx)
+		if !fits(start) {
+			if skippedRetired == nil {
+				skippedRetired = make(map[owner]struct{})
+			}
+			skippedRetired[id] = struct{}{}
+		}
 	}
 	for key, entry := range st.stats {
+		start := len(response.Stats)
 		response.Stats = appendDeltaStats(response.Stats, entry.Email, key, entry.CurrentRx-entry.BaseRx, entry.CurrentTx-entry.BaseTx)
+		if !fits(start) {
+			if skipped == nil {
+				skipped = make(map[string]struct{})
+			}
+			skipped[key] = struct{}{}
+		}
 	}
-	if limit > 0 && proto.Size(response) > limit {
+	if len(response.Stats) == 0 && (skippedRetired != nil || skipped != nil) {
+		// Not even one balance fits.
 		return nil, ErrResponseTooLarge
 	}
 	if reset {
 		if limit > 0 && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		st.retired = nil
+		for id := range st.retired {
+			if _, keep := skippedRetired[id]; !keep {
+				delete(st.retired, id)
+			}
+		}
+		if len(st.retired) == 0 {
+			st.retired = nil
+		}
 		for key, entry := range st.stats {
+			if _, keep := skipped[key]; keep {
+				continue
+			}
 			entry.BaseRx = entry.CurrentRx
 			entry.BaseTx = entry.CurrentTx
 			if entry.IsDeleted {

@@ -576,26 +576,51 @@ func TestOversizedResetKeepsRetiredAndCurrentBalances(t *testing.T) {
 	updateSample(st, "gone", "carol", 0, 9, "")
 	st.RemoveStats("gone")
 	size := proto.Size(st.GetUsersStats(t.Context(), false))
-	if reply, err := st.GetUsersStatsLimited(t.Context(), true, size-1); err != ErrResponseTooLarge || reply != nil {
-		t.Fatalf("reply=%v err=%v", reply, err)
-	}
-	reply, err := st.GetUsersStatsLimited(t.Context(), true, size)
+	got := map[string]int64{}
+	first, err := st.GetUsersStatsLimited(t.Context(), true, size-1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := map[string]int64{}
-	for _, stat := range reply.Stats {
+	if len(first.Stats) == 0 || len(first.Stats) == 3 || proto.Size(first) > size-1 {
+		t.Fatalf("partial reply has %d stats, %d bytes", len(first.Stats), proto.Size(first))
+	}
+	for _, stat := range first.Stats {
+		got[stat.Name] += stat.Value
+	}
+	// The balances left out stay pending for the next poll.
+	rest, err := st.GetUsersStatsLimited(t.Context(), true, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Stats)+len(rest.Stats) != 3 {
+		t.Fatalf("stats across polls: %d + %d", len(first.Stats), len(rest.Stats))
+	}
+	for _, stat := range rest.Stats {
 		got[stat.Name] += stat.Value
 	}
 	if got["alice"] != 42 || got["bob"] != 5 || got["carol"] != 9 {
-		t.Fatalf("balances after retry: %v", got)
+		t.Fatalf("balances across polls: %v", got)
 	}
 	if len(st.GetUsersStats(t.Context(), false).Stats) != 0 {
 		t.Fatal("duplicate traffic after reset")
 	}
+	if _, ok := st.stats["gone"]; ok {
+		t.Fatal("reported deleted peer was kept")
+	}
 }
 
-func TestRetiredOwnersPushResetOverGRPCLimit(t *testing.T) {
+func TestUsersStatsTooSmallLimitKeepsBalances(t *testing.T) {
+	st := New()
+	updateSample(st, "key", "alice", 42, 0, "")
+	if reply, err := st.GetUsersStatsLimited(t.Context(), true, 1); err != ErrResponseTooLarge || reply != nil {
+		t.Fatalf("reply=%v err=%v", reply, err)
+	}
+	if got := st.GetUsersStats(t.Context(), true).Stats; len(got) != 1 || got[0].Value != 42 {
+		t.Fatalf("balance after rejected reset: %v", got)
+	}
+}
+
+func TestUsersStatsResetDrainsOverGRPCLimit(t *testing.T) {
 	const limit = 64 << 20
 	st := New()
 	// Reuse a long name across distinct keys so the encoded response crosses
@@ -607,29 +632,33 @@ func TestRetiredOwnersPushResetOverGRPCLimit(t *testing.T) {
 		st.SetOwner(key, "current")
 		updateSample(st, key, "current", 2, 0, "")
 	}
-	if got, err := st.GetUsersStatsLimited(t.Context(), true, limit); err != ErrResponseTooLarge || got != nil {
-		t.Fatalf("unexpected oversized reset result: %v", err)
-	}
-	// A named reset can still collect current balances after the rejection.
-	if got := st.GetStats(t.Context(), []string{"0"}, true).Stats; len(got) != 1 || got[0].Name != "current" || got[0].Value != 1 {
-		t.Fatal("current balance lost")
-	}
-	got := st.GetUsersStats(t.Context(), true).Stats
-	retired, current := 0, 0
-	for _, s := range got {
-		if s.Value != 1 {
-			t.Fatalf("unexpected delta: %d", s.Value)
+	retired, current, polls := 0, 0, 0
+	for {
+		reply, err := st.GetUsersStatsLimited(t.Context(), true, limit)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if s.Name == former {
-			retired++
-		} else if s.Name == "current" {
-			current++
+		if len(reply.Stats) == 0 {
+			break
+		}
+		if polls++; polls > 3 {
+			t.Fatal("reset does not drain")
+		}
+		if size := proto.Size(reply); size > limit {
+			t.Fatalf("reply of %d bytes exceeds the limit", size)
+		}
+		for _, s := range reply.Stats {
+			if s.Value != 1 {
+				t.Fatalf("unexpected delta: %d", s.Value)
+			}
+			if s.Name == former {
+				retired++
+			} else if s.Name == "current" {
+				current++
+			}
 		}
 	}
-	if retired != 64 || current != 63 {
-		t.Fatalf("retired=%d current=%d", retired, current)
-	}
-	if len(st.GetUsersStats(t.Context(), true).Stats) != 0 {
-		t.Fatal("duplicate traffic")
+	if polls < 2 || retired != 64 || current != 64 {
+		t.Fatalf("polls=%d retired=%d current=%d", polls, retired, current)
 	}
 }
