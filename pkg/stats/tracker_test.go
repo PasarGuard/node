@@ -747,3 +747,38 @@ func TestLimitedResetDeliversOldestCarriedBalance(t *testing.T) {
 		t.Fatalf("active balance delivered at poll %d", delivered)
 	}
 }
+
+// A carried balance keeps its place in the queue when its key changes owner
+// and the balance moves to the former owner's ledger.
+func TestLimitedResetKeepsPriorityAcrossOwnerChange(t *testing.T) {
+	st := New()
+	updateSample(st, "key", "alice", 7, 0, "")
+	retire := func(i int) {
+		key, name := fmt.Sprintf("r%02d", i), fmt.Sprintf("rxx%02d", i)
+		updateSample(st, key, name, 7, 0, "")
+		st.SetOwner(key, "other")
+	}
+	retire(0)
+	only := New()
+	updateSample(only, "key", "alice", 7, 0, "")
+	limit := proto.Size(only.GetUsersStats(t.Context(), false))
+	first, err := st.GetUsersStatsLimited(t.Context(), true, limit)
+	if err != nil || len(first.Stats) != 1 {
+		t.Fatalf("first poll: %v %v", first, err)
+	}
+	if first.Stats[0].Name == "alice" {
+		t.Skip("alice went first; nothing was carried")
+	}
+	// Alice is carried. Her key moves to bob, and newer balances arrive.
+	st.SetOwner("key", "bob")
+	for i := 1; i <= 5; i++ {
+		retire(i)
+	}
+	next, err := st.GetUsersStatsLimited(t.Context(), true, limit)
+	if err != nil || len(next.Stats) != 1 {
+		t.Fatalf("second poll: %v %v", next, err)
+	}
+	if next.Stats[0].Name != "alice" {
+		t.Fatalf("carried balance lost its place after the owner change: got %s", next.Stats[0].Name)
+	}
+}

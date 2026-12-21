@@ -436,13 +436,30 @@ func (st *Tracker) SetOwner(key, email string) {
 		id := owner{key, e.Email}
 		pending := st.retired[id]
 		st.retired[id] = delta{pending.rx + rx, pending.tx + tx}
+		// The balance keeps its place in the queue of pending replies.
+		if since, ok := st.carried[key]; ok {
+			if earlier, ok := st.carriedRetired[id]; !ok || since < earlier {
+				if st.carriedRetired == nil {
+					st.carriedRetired = make(map[owner]uint64)
+				}
+				st.carriedRetired[id] = since
+			}
+		}
 	}
+	delete(st.carried, key)
 	// A returning owner's balance becomes part of the ordinary named delta.
 	id := owner{key, email}
 	pending := st.retired[id]
 	delete(st.retired, id)
 	if len(st.retired) == 0 {
 		st.retired = nil
+	}
+	if since, ok := st.carriedRetired[id]; ok {
+		delete(st.carriedRetired, id)
+		if st.carried == nil {
+			st.carried = make(map[string]uint64)
+		}
+		st.carried[key] = since
 	}
 	*e = Entry{Email: email, CurrentRx: e.CurrentRx, CurrentTx: e.CurrentTx,
 		BaseRx: e.CurrentRx - pending.rx, BaseTx: e.CurrentTx - pending.tx}
