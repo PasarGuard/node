@@ -184,38 +184,32 @@ func (wg *WireGuard) syncUsersPartialReconcile(ctx context.Context, users []*com
 	if ctx.Err() != nil {
 		if filterDeferredPeers(existingSubset, desiredPeers, touchedEmails) {
 			syncErr = ctx.Err()
-			diff, err = wg.buildSyncDiff(existingSubset, desiredPeers)
-			if err != nil {
-				return err
-			}
 		}
 	}
 	if transferred && !sampled {
-		// With no reliable baseline a handover would charge the old owner's
-		// counters to the new one. Commit the revocations separately so the
-		// tracker records the reset even if a subsequent grant fails.
-		var revoke SyncDiff
-		for key, peer := range existingSubset {
-			if next := desiredPeers[key]; next != nil && peer.Email != next.Email {
-				revoke.RemoveKeys = append(revoke.RemoveKeys, key)
-				revoke.PeerConfigs = append(revoke.PeerConfigs, buildRemoveConfig(peer.PublicKey))
-				delete(existingSubset, key)
+		// Keep the live peer and its counters until a retry can establish
+		// the ownership boundary. A rotation by either owner must wait too.
+		var pending []string
+		for key, next := range desiredPeers {
+			if current := existingSubset[key]; current != nil && current.Email != next.Email {
+				delete(touchedEmails, current.Email)
+				pending = append(pending, key)
 			}
 		}
-		if len(revoke.RemoveKeys) > 0 {
-			wg.emitWarningLogf("no final counters for handover, resetting %d peers", len(revoke.RemoveKeys))
-			if err := wg.applyPartialDiff(&revoke); err != nil {
-				return err
+		if len(pending) > 0 {
+			for key, next := range desiredPeers {
+				if _, apply := touchedEmails[next.Email]; !apply && existingSubset[key] == nil {
+					pending = append(pending, key)
+				}
 			}
-			// A re-created peer is now a grant. Recheck cancellation after
-			// the removal, including dependencies on a deferred rotation.
-			if ctx.Err() != nil && filterDeferredPeers(existingSubset, desiredPeers, touchedEmails) {
-				syncErr = ctx.Err()
-			}
-			diff, err = wg.buildSyncDiff(existingSubset, desiredPeers)
-			if err != nil {
-				return err
-			}
+			deferPeerChanges(existingSubset, desiredPeers, touchedEmails, pending)
+			syncErr = backend.RetryLater(fmt.Errorf("wireguard ownership transfer deferred: final counters unavailable"))
+		}
+	}
+	if syncErr != nil {
+		diff, err = wg.buildSyncDiff(existingSubset, desiredPeers)
+		if err != nil {
+			return err
 		}
 	}
 	if err := wg.applyPartialDiff(diff); err != nil {
@@ -264,6 +258,12 @@ func filterDeferredPeers(existing map[string]*PeerInfo, desired map[string]*Desi
 		return false
 	}
 
+	deferPeerChanges(existing, desired, touched, pending)
+	return true
+}
+
+// Keep both sides of deferred rotations and any peers depending on their prefixes.
+func deferPeerChanges(existing map[string]*PeerInfo, desired map[string]*DesiredPeer, touched map[string]struct{}, pending []string) {
 	oldKey := make(map[string]string, len(existing))
 	for key, peer := range existing {
 		oldKey[peer.Email] = key
@@ -314,7 +314,6 @@ func filterDeferredPeers(existing map[string]*PeerInfo, desired map[string]*Desi
 		keep(key)
 		keep(oldKey[next.Email])
 	}
-	return true
 }
 
 // Every requested network must fit inside a previously authorized network.

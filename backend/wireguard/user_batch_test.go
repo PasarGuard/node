@@ -203,28 +203,65 @@ func TestTransferRetriesLostFinalRead(t *testing.T) {
 }
 
 func TestTransferWithoutBaselineSeparatesCounters(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		wg, k, key, _ := batchFixture(t)
+		k.move(t, key, 40)
+		wg.updateConnectedPeers(t.Context())
+		k.move(t, key, 2)
+		ctx, cancel := context.WithCancel(t.Context())
+		reads := 0
+		wg.manager.client = &fakeWGClient{
+			configureDeviceFn: func(string, wgtypes.Config) error {
+				t.Fatal("ownership-only transfer attempted a kernel update")
+				return nil
+			},
+			deviceFn: func(string) (*wgtypes.Device, error) {
+				reads++
+				if canceled {
+					cancel()
+				}
+				return nil, errors.New("device unavailable")
+			},
+		}
+		users := []*common.User{{Email: "alice"}, counterTestUser("carol", key, "10.74.0.2/32")}
+		err := wg.UpdateUsers(ctx, users)
+		cancel()
+		if !backend.IsRetryLater(err) || reads != 2 || wg.peerStore.GetByEmail("alice") == nil || wg.peerStore.GetByEmail("carol") != nil {
+			t.Fatalf("reads=%d peers=%v err=%v", reads, wg.peerStore.GetAll(), err)
+		}
+		wg.manager.client = k
+		if err := wg.UpdateUsers(t.Context(), users); err != nil {
+			t.Fatal(err)
+		}
+		k.move(t, key, 5)
+		wg.updateConnectedPeers(t.Context())
+		got := map[string]int64{}
+		for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {
+			if s.Type == "uplink" {
+				got[s.Name] += s.Value
+			}
+		}
+		if got["alice"] != 42 || got["carol"] != 5 {
+			t.Fatalf("traffic after transfer: %v", got)
+		}
+	}
+}
+
+func TestDeferredTransferKeepsRotationAndAppliesRevocation(t *testing.T) {
 	wg, k, key, _ := batchFixture(t)
-	k.move(t, key, 40)
-	wg.updateConnectedPeers(t.Context())
-	k.move(t, key, 2)
 	wg.manager.client = &fakeWGClient{configureDeviceFn: k.ConfigureDevice, deviceFn: func(string) (*wgtypes.Device, error) {
 		return nil, errors.New("device unavailable")
 	}}
-	if err := wg.UpdateUsers(t.Context(), []*common.User{{Email: "alice"}, counterTestUser("carol", key, "10.74.0.2/32")}); err != nil {
-		t.Fatal(err)
+	err := wg.UpdateUsers(t.Context(), []*common.User{
+		counterTestUser("alice", mustGeneratePublicKey(t), "10.74.0.4/32"),
+		counterTestUser("carol", key, "10.74.0.2/32"),
+		{Email: "bob"},
+	})
+	if !backend.IsRetryLater(err) || len(k.peers) != 1 || wg.peerStore.GetByEmail("bob") != nil || wg.peerStore.GetByEmail("carol") != nil {
+		t.Fatalf("peers=%v err=%v", wg.peerStore.GetAll(), err)
 	}
-	wg.manager.client = k
-	k.move(t, key, 5)
-	wg.updateConnectedPeers(t.Context())
-	got := map[string]int64{}
-	for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {
-		if s.Type == "uplink" {
-			got[s.Name] += s.Value
-		}
-	}
-	// Only the two bytes since the last successful read are unrecoverable.
-	if got["alice"] != 40 || got["carol"] != 5 {
-		t.Fatalf("traffic after transfer: %v", got)
+	if peer := wg.peerStore.GetByEmail("alice"); peer == nil || peer.PublicKey.String() != key || k.peers[peer.PublicKey] == nil {
+		t.Fatal("lost original peer")
 	}
 }
 
