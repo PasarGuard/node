@@ -609,14 +609,28 @@ func TestOversizedResetKeepsRetiredAndCurrentBalances(t *testing.T) {
 	}
 }
 
-func TestUsersStatsTooSmallLimitKeepsBalances(t *testing.T) {
+func TestUsersStatsResetDropsBalanceThatCannotFit(t *testing.T) {
 	st := New()
-	updateSample(st, "key", "alice", 42, 0, "")
-	if reply, err := st.GetUsersStatsLimited(t.Context(), true, 1); err != ErrResponseTooLarge || reply != nil {
-		t.Fatalf("reply=%v err=%v", reply, err)
+	updateSample(st, "huge", strings.Repeat("x", 64), 42, 0, "")
+	updateSample(st, "key", "alice", 7, 0, "")
+	only := New()
+	updateSample(only, "key", "alice", 7, 0, "")
+	limit := proto.Size(only.GetUsersStats(t.Context(), false))
+	// A poll without reset leaves the oversized balance pending.
+	if got, err := st.GetUsersStatsLimited(t.Context(), false, limit); err != nil || len(got.Stats) != 1 || got.Stats[0].Name != "alice" {
+		t.Fatalf("reply=%v err=%v", got, err)
 	}
-	if got := st.GetUsersStats(t.Context(), true).Stats; len(got) != 1 || got[0].Value != 42 {
-		t.Fatalf("balance after rejected reset: %v", got)
+	reply, err := st.GetUsersStatsLimited(t.Context(), true, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reply.Stats) != 1 || reply.Stats[0].Name != "alice" || reply.Stats[0].Value != 7 || proto.Size(reply) > limit {
+		t.Fatalf("reply: %v", reply.Stats)
+	}
+	// The reset drops the balance that no reply can carry instead of
+	// repeating it on every poll.
+	if got := st.GetUsersStats(t.Context(), true).Stats; len(got) != 0 {
+		t.Fatalf("pending after reset: %v", got)
 	}
 }
 

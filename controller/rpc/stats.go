@@ -2,7 +2,6 @@ package rpc
 
 import (
 	"context"
-	"errors"
 
 	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
@@ -29,9 +28,6 @@ func (s *Service) GetStats(ctx context.Context, request *common.StatRequest) (*c
 		ctx = context.WithValue(ctx, statspkg.ResponseLimitKey{}, maxMsgSize)
 	}
 	stats, err := backend.GetStats(ctx, request)
-	if errors.Is(err, statspkg.ErrResponseTooLarge) {
-		return nil, status.Error(codes.ResourceExhausted, err.Error())
-	}
 	if err != nil {
 		err = common.InterceptNotFound(err)
 		return nil, err

@@ -2,7 +2,7 @@ package stats
 
 import (
 	"context"
-	"errors"
+	"log"
 	"sync"
 	"time"
 
@@ -148,14 +148,13 @@ func (st *Tracker) GetUsersStats(ctx context.Context, reset bool) *common.StatRe
 // ResponseLimitKey carries the transport's maximum encoded reply size in bytes.
 type ResponseLimitKey struct{}
 
-var ErrResponseTooLarge = errors.New("statistics exceed the response size limit, counters were not reset")
-
 // statsField is the wire number of StatResponse.stats, used to size each element.
 var statsField = (&common.StatResponse{}).ProtoReflect().Descriptor().Fields().ByName("stats").Number()
 
 // GetUsersStatsLimited reports the pending balances that fit in limit encoded
 // bytes. A reset commits only the balances in the reply, so the rest stay
-// pending for the next poll instead of blocking every later reset.
+// pending for the next poll instead of blocking every later reset. A balance
+// that could never fit is logged and dropped by the reset.
 // A zero limit leaves non-RPC callers unrestricted.
 func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit int) (*common.StatResponse, error) {
 	if reset {
@@ -172,8 +171,9 @@ func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit i
 
 	// fits keeps the stats appended after start if the reply stays within
 	// limit. A balance's uplink and downlink are kept or dropped together.
+	// It returns false only for a balance that a later poll can report.
 	size := 0
-	fits := func(start int) bool {
+	fits := func(start int, key string) bool {
 		if limit <= 0 {
 			return true
 		}
@@ -181,12 +181,18 @@ func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit i
 		for _, stat := range response.Stats[start:] {
 			n += protowire.SizeTag(statsField) + protowire.SizeBytes(proto.Size(stat))
 		}
-		if size+n > limit {
-			clear(response.Stats[start:])
-			response.Stats = response.Stats[:start]
+		if size+n <= limit {
+			size += n
+			return true
+		}
+		clear(response.Stats[start:])
+		response.Stats = response.Stats[:start]
+		if n <= limit {
 			return false
 		}
-		size += n
+		if reset {
+			log.Printf("dropping traffic balance of key %s: its %d bytes exceed the %d-byte reply limit", key, n, limit)
+		}
 		return true
 	}
 	// Balances left out of the reply. Allocated only once the limit is hit.
@@ -195,7 +201,7 @@ func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit i
 	for id, pending := range st.retired {
 		start := len(response.Stats)
 		response.Stats = appendDeltaStats(response.Stats, id.email, id.key, pending.rx, pending.tx)
-		if !fits(start) {
+		if !fits(start, id.key) {
 			if skippedRetired == nil {
 				skippedRetired = make(map[owner]struct{})
 			}
@@ -205,16 +211,12 @@ func (st *Tracker) GetUsersStatsLimited(ctx context.Context, reset bool, limit i
 	for key, entry := range st.stats {
 		start := len(response.Stats)
 		response.Stats = appendDeltaStats(response.Stats, entry.Email, key, entry.CurrentRx-entry.BaseRx, entry.CurrentTx-entry.BaseTx)
-		if !fits(start) {
+		if !fits(start, key) {
 			if skipped == nil {
 				skipped = make(map[string]struct{})
 			}
 			skipped[key] = struct{}{}
 		}
-	}
-	if len(response.Stats) == 0 && (skippedRetired != nil || skipped != nil) {
-		// Not even one balance fits.
-		return nil, ErrResponseTooLarge
 	}
 	if reset {
 		if limit > 0 && ctx.Err() != nil {
