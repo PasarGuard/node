@@ -547,6 +547,8 @@ func (wg *WireGuard) refreshPendingCounters(ctx context.Context) error {
 		}
 	}
 	collect(device)
+	// Counters already read are kept even when the call returns early.
+	defer func() { wg.statsTracker.UpdateStatsBatch(samples) }()
 	if len(present) < len(wg.pendingCounters) {
 		// A dump can omit a live peer. Retire a key only when a second dump
 		// agrees; one it shows stays pending and is removed next.
@@ -566,7 +568,6 @@ func (wg *WireGuard) refreshPendingCounters(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return backend.RetryLater(err)
 	}
-	wg.statsTracker.UpdateStatsBatch(samples)
 	for key := range wg.pendingCounters {
 		if _, ok := present[key]; !ok {
 			wg.retirePendingPeer(key)

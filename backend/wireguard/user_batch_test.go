@@ -939,3 +939,35 @@ func TestUnverifiedPeerRecreatedCountsFromZero(t *testing.T) {
 		}
 	}
 }
+
+// When confirming one pending peer's absence fails, the final counters
+// already read for the others are still recorded.
+func TestPendingCleanupKeepsSamplesWhenConfirmationFails(t *testing.T) {
+	k := newCounterKernel()
+	wg := newCounterTestWG(t, k)
+	present, gone := wgtypes.Key{1}, wgtypes.Key{2}
+	k.peers[present] = &wgtypes.Peer{PublicKey: present, ReceiveBytes: 7, LastHandshakeTime: time.Now()}
+	wg.pendingCounters = map[wgtypes.Key]string{present: "alice", gone: "bob"}
+	reads := 0
+	wg.manager.client = &fakeWGClient{configureDeviceFn: k.ConfigureDevice, deviceFn: func(name string) (*wgtypes.Device, error) {
+		reads++
+		if reads == 2 {
+			return nil, errors.New("read failed")
+		}
+		return k.Device(name)
+	}}
+
+	err := wg.finishRevokedPeers(t.Context())
+	if !backend.IsRetryLater(err) || reads != 2 || len(wg.pendingCounters) != 2 {
+		t.Fatalf("err=%v reads=%d pending=%d", err, reads, len(wg.pendingCounters))
+	}
+	var got int64
+	for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {
+		if s.Name == "alice" && s.Type == "downlink" {
+			got += s.Value
+		}
+	}
+	if got != 7 {
+		t.Fatalf("final counters read before the failed confirmation: %d", got)
+	}
+}
