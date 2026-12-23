@@ -4,6 +4,7 @@ package wireguard
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -201,7 +203,14 @@ func wireGuardServerPublicKey(t *testing.T, wg *WireGuard) string {
 func startWGHTTPServerAtIP(t *testing.T, serverIP string) string {
 	t.Helper()
 
-	listener, err := net.Listen("tcp", net.JoinHostPort(serverIP, "0"))
+	// A newly assigned IPv6 address may still be tentative after link-up.
+	addr := net.JoinHostPort(serverIP, "0")
+	deadline := time.Now().Add(connectRetryWindow)
+	listener, err := net.Listen("tcp", addr)
+	for errors.Is(err, syscall.EADDRNOTAVAIL) && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+		listener, err = net.Listen("tcp", addr)
+	}
 	if err != nil {
 		t.Fatalf("failed to start test webserver on %s: %v", serverIP, err)
 	}

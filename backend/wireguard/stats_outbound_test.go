@@ -3,7 +3,9 @@ package wireguard
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pasarguard/node/common"
 	pkgstats "github.com/pasarguard/node/pkg/stats"
@@ -255,5 +257,47 @@ func TestGetStatsOutboundsReturnsErrorWhenInterfaceStatsUnavailable(t *testing.T
 		Type: common.StatType_Outbounds,
 	}); err == nil {
 		t.Fatal("expected error when interface stats are unavailable")
+	}
+}
+
+func TestInterfaceResetsFollowDeviceReadOrder(t *testing.T) {
+	first := make(chan struct{})
+	second := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	manager := &Manager{nl: mockNetlinkOps{linkByName: func(string) (netlink.Link, error) {
+		n := calls.Add(1)
+		switch n {
+		case 1:
+			close(first)
+			<-release
+		case 2:
+			close(second)
+		}
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Statistics: &netlink.LinkStatistics{RxBytes: uint64(n) * 100}}}, nil
+	}}}
+	wg := &WireGuard{manager: manager, interfaceStats: pkgstats.NewInterfaceCountersTracker()}
+	wg.interfaceStats.Delta(0, 0, true)
+	results := make(chan *common.StatResponse, 2)
+	poll := func() {
+		r, err := wg.handleInterfaceOutboundStats("wg", true)
+		if err != nil {
+			t.Error(err)
+		}
+		results <- r
+	}
+	go poll()
+	<-first
+	go poll()
+	select {
+	case <-second:
+		t.Error("second read overtook the first reset")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	for range 2 {
+		if got := statValueByType(t, <-results, "downlink"); got != 100 {
+			t.Errorf("delta = %d, want 100", got)
+		}
 	}
 }

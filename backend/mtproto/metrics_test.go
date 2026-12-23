@@ -94,6 +94,7 @@ telemt_user_octets_to_client_total{user="alice"} 20
 func TestParseMetricsRejectsBadUserSeries(t *testing.T) {
 	for _, line := range []string{
 		`telemt_user_octets_to_client_total{user="alice"} many`,
+		`telemt_user_octets_to_client_total{user="alice"} -1`,
 		`telemt_user_octets_to_client_total{user="alice} 1`,
 		`telemt_user_octets_to_client_total{user="alice"}`,
 		`telemt_telemetry_user_series_suppressed yes`,

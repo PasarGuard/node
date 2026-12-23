@@ -84,8 +84,9 @@ func (wg *WireGuard) buildSyncDiff(
 			}
 		}
 
-		if existing.Email != target.Email || !ipnetsEqual {
-			if !ipnetsEqual {
+		_, unverified := wg.unverifiedPeers[existing.PublicKey]
+		if existing.Email != target.Email || !ipnetsEqual || unverified {
+			if !ipnetsEqual || unverified {
 				config, err := buildAddConfigFromPeerInfo(target, psk)
 				if err != nil {
 					log.Printf("quarantining peer update %s due to config error: %v", target.Email, err)
@@ -213,6 +214,7 @@ func peerIPAllowedOnInterface(peerNet *net.IPNet, ifaceNets []*net.IPNet) bool {
 func (wg *WireGuard) collectDesiredPeers(users []*common.User) (map[string]*DesiredPeer, error) {
 	desiredPeers := make(map[string]*DesiredPeer)
 	seenIPs := make(map[string]string)
+	ifaceNets := wg.config.InterfaceNetworks()
 
 	for _, user := range users {
 		if !shouldIncludeUserInInterface(user, wg.config.InterfaceName) {
@@ -228,8 +230,6 @@ func (wg *WireGuard) collectDesiredPeers(users []*common.User) (map[string]*Desi
 			log.Printf("quarantining user %s due to invalid public key: %v", email, err)
 			continue
 		}
-
-		ifaceNets := wg.config.InterfaceNetworks()
 
 		var allowedIPNets []net.IPNet
 		var hasInvalidIP bool
@@ -313,16 +313,17 @@ func normalizeUsers(users []*common.User) []*common.User {
 	lastByEmail := make(map[string]*common.User, len(users))
 
 	for _, user := range users {
-		switch {
-		case user == nil,
-			user.GetEmail() == "",
-			user.GetProxies() == nil,
-			user.GetProxies().GetWireguard() == nil,
-			user.GetProxies().GetWireguard().GetPublicKey() == "",
-			len(user.GetProxies().GetWireguard().GetPeerIps()) == 0:
+		email := user.GetEmail()
+		if email == "" {
 			continue
 		}
-		lastByEmail[user.GetEmail()] = user
+		peer := user.GetProxies().GetWireguard()
+		if peer.GetPublicKey() == "" || len(peer.GetPeerIps()) == 0 {
+			// A final revocation supersedes any grant earlier in the batch.
+			delete(lastByEmail, email)
+			continue
+		}
+		lastByEmail[email] = user
 	}
 
 	normalized := make([]*common.User, 0, len(lastByEmail))

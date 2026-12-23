@@ -24,9 +24,9 @@ func TestParseStatNameValid(t *testing.T) {
 
 func TestParseStatNameRejectsMalformed(t *testing.T) {
 	tests := []string{
-		"user>>>alice@example.com>>>online",  // too short
-		"user>>>>>>traffic>>>uplink",         // empty name
-		"user>>>alice@example.com>>>>>>uplink", // empty link
+		"user>>>alice@example.com>>>online",     // too short
+		"user>>>>>>traffic>>>uplink",            // empty name
+		"user>>>alice@example.com>>>>>>uplink",  // empty link
 		"user>>>alice@example.com>>>traffic>>>", // empty type
 	}
 
@@ -53,5 +53,12 @@ func TestBuildStatResponseSkipsMalformedAndMapsFields(t *testing.T) {
 	}
 	if resp.GetStats()[1].GetName() != "alice@example.com" || resp.GetStats()[1].GetLink() != "traffic" || resp.GetStats()[1].GetType() != "downlink" || resp.GetStats()[1].GetValue() != 456 {
 		t.Fatalf("unexpected second stat mapping: %+v", resp.GetStats()[1])
+	}
+}
+
+func TestParseStatNameIgnoresTrailingSegments(t *testing.T) {
+	name, link, kind, ok := parseStatName("user>>>alice>>>traffic>>>uplink>>>extra")
+	if !ok || name != "alice" || link != "traffic" || kind != "uplink" {
+		t.Fatalf("unexpected fields %q %q %q", name, link, kind)
 	}
 }
