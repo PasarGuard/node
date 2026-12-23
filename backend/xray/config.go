@@ -1111,10 +1111,22 @@ func NewConfig(config string, exclude []string) (*Config, error) {
 		if i == nil {
 			return nil, fmt.Errorf("xray inbound %d is null", index)
 		}
+		excluded := slices.Contains(exclude, i.Tag)
+		if !excluded && i.Protocol == Shadowsocks {
+			method, ok := i.Settings["method"].(string)
+			if value := i.Settings["method"]; value != nil && !ok {
+				return nil, fmt.Errorf("inbound %q: Shadowsocks method must be a string", i.Tag)
+			}
+			if method != "" && !strings.HasPrefix(method, "2022-blake3") {
+				if _, ok := api.CipherType_value[strings.ToLower(method)]; !ok {
+					return nil, fmt.Errorf("inbound %q: unsupported Shadowsocks method %q", i.Tag, method)
+				}
+			}
+		}
 		if i.clients == nil {
 			i.clients = make(map[string]api.Account)
 		}
-		if slices.Contains(exclude, i.Tag) {
+		if excluded {
 			i.mu.Lock()
 			i.exclude = true
 			i.mu.Unlock()

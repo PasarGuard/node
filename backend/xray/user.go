@@ -160,6 +160,18 @@ func (i *Inbound) wireguardAccountForInbound(account *api.WireguardAccount) (*ap
 	return &filtered, true
 }
 
+const defaultClassicShadowsocksMethod = "chacha20-ietf-poly1305"
+
+func classicShadowsocksAccount(inbound *Inbound, account *api.ShadowsocksTcpAccount) *api.ShadowsocksTcpAccount {
+	copy := *account
+	method, _ := inbound.Settings["method"].(string)
+	if method == "" {
+		method = defaultClassicShadowsocksMethod
+	}
+	copy.Method = strings.ToLower(method)
+	return &copy
+}
+
 func checkShadowsocks2022(method string, account api.ShadowsocksAccount) api.ShadowsocksAccount {
 	account.Password = common.EnsureBase64Password(account.Password, method)
 
@@ -206,7 +218,7 @@ func inboundAccount(inbound *Inbound, settings api.ProxySettings) (api.Account, 
 		if settings.Shadowsocks == nil {
 			return nil, false
 		}
-		return settings.Shadowsocks, true
+		return classicShadowsocksAccount(inbound, settings.Shadowsocks), true
 
 	case Hysteria:
 		if settings.Hysteria == nil {
