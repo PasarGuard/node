@@ -101,7 +101,7 @@ func TestConvertLivePartsUsesTheInstalledXray(t *testing.T) {
 
 	// xray refuses VLESS without encryption to a public address.
 	bad := livePlanConfig(t, livePlanJSON(planOutbounds(planDirect,
-		`{"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": "8.8.8.8", "port": 443, "users": [{"id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none"}]}]}}`,
+		`{"tag": "proxy", "protocol": "vless", "settings": {"address": "8.8.8.8", "port": 443, "id": "b831381d-6324-4d53-ad4f-8cda48b30811", "encryption": "none"}}`,
 	), "[]"), nil)
 	if _, err := core.convertLiveParts(context.Background(), bad); err == nil || !strings.Contains(err.Error(), "convert") {
 		t.Fatalf("convertLiveParts accepted an outbound xray rejects: %v", err)

@@ -78,3 +78,15 @@ func TestBandwidthDeltaCountsTrafficSinceACounterReset(t *testing.T) {
 		t.Fatalf("outgoing bytes: got %d, want 2300", tx)
 	}
 }
+
+func TestBandwidthRateUsesElapsedTime(t *testing.T) {
+	start := time.Now()
+	first := counters{at: start, network: []net.IOCountersStat{{Name: "eth0", BytesRecv: 10, BytesSent: 20}}}
+	second := counters{at: start.Add(1500 * time.Millisecond), network: []net.IOCountersStat{{Name: "eth0", BytesRecv: 160, BytesSent: 320}}}
+	if rx, tx := bandwidthRate(first, second); rx != 100 || tx != 200 {
+		t.Fatalf("got %d/%d bytes per second", rx, tx)
+	}
+	if rx, tx := bandwidthRate(first, first); rx != 0 || tx != 0 {
+		t.Fatal("zero interval should produce zero rates")
+	}
+}

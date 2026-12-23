@@ -69,7 +69,8 @@ func TestWireguardPeerIPsAreFilteredPerInbound(t *testing.T) {
 func TestWireguardInboundOmitsPeersWithoutMatchingIPs(t *testing.T) {
 	inbound := &Inbound{Tag: "wg-v4", Protocol: Wireguard, Settings: map[string]any{"address": []any{"10.10.0.1/24"}}}
 	user := testWireguardUser([]string{"10.20.0.2/32"})
-	inbound.syncUsers([]*common.User{user})
+	cfg := &Config{InboundConfigs: []*Inbound{inbound}}
+	cfg.syncUsers([]*common.User{user})
 	if len(inbound.clients) != 0 {
 		t.Fatalf("startup clients = %v", inbound.clients)
 	}
@@ -81,7 +82,7 @@ func TestWireguardInboundOmitsPeersWithoutMatchingIPs(t *testing.T) {
 	if account, active := isActiveInbound(inbound, user.Inbounds, settings); active || account != nil {
 		t.Fatalf("single user account = %#v, active = %t", account, active)
 	}
-	_, updates := (&Config{InboundConfigs: []*Inbound{inbound}}).buildInboundUpdates([]*common.User{user})
+	_, updates := cfg.buildInboundUpdates([]*common.User{user})
 	if len(updates[inbound.Tag].accounts) != 0 {
 		t.Fatalf("incremental accounts = %v", updates[inbound.Tag].accounts)
 	}

@@ -619,6 +619,9 @@ func TestUpdateUsersAllowsKeyTransferWhenBothUsersTouched(t *testing.T) {
 		manager: &Manager{
 			iFaceName: "wg-test",
 			client: &fakeWGClient{
+				deviceFn: func(string) (*wgtypes.Device, error) {
+					return &wgtypes.Device{Peers: []wgtypes.Peer{{PublicKey: dummyKey(oldKey)}}}, nil
+				},
 				configureDeviceFn: func(interfaceName string, cfg wgtypes.Config) error {
 					applyCalls++
 					return nil
@@ -995,6 +998,9 @@ func TestUpdateUsersAllowsKeyHandoverFromUserWhoLostAccess(t *testing.T) {
 		manager: &Manager{
 			iFaceName: "wg-test",
 			client: &fakeWGClient{
+				deviceFn: func(string) (*wgtypes.Device, error) {
+					return &wgtypes.Device{Peers: []wgtypes.Peer{{PublicKey: dummyKey(key)}}}, nil
+				},
 				configureDeviceFn: func(interfaceName string, cfg wgtypes.Config) error { return nil },
 			},
 		},

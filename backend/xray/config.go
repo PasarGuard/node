@@ -64,15 +64,67 @@ type Inbound struct {
 }
 
 func (c *Config) syncUsers(users []*common.User) {
-	for _, i := range c.InboundConfigs {
-		if i.exclude {
-			continue
+	// Build replacement maps privately, publishing each one under its inbound
+	// lock. Never mutate the accounts visible to concurrent serialization.
+	type target struct {
+		inbound *Inbound
+		clients map[string]api.Account
+		count   int
+		last    int
+	}
+	byTag := make(map[string][]*target, len(c.InboundConfigs))
+	for _, inbound := range c.InboundConfigs {
+		if !inbound.exclude {
+			byTag[inbound.Tag] = append(byTag[inbound.Tag], &target{inbound: inbound})
 		}
-		i.syncUsers(users)
+	}
+	// Repeated tags count once per user. Do not retain assignment slices.
+	for index, user := range users {
+		for _, tag := range user.GetInbounds() {
+			for _, t := range byTag[tag] {
+				if t.last != index+1 {
+					t.count++
+					t.last = index + 1
+				}
+			}
+		}
+	}
+	for _, targets := range byTag {
+		for _, t := range targets {
+			t.clients = make(map[string]api.Account, t.count)
+			t.last = 0
+		}
+	}
+	for index, user := range users {
+		var settings api.ProxySettings
+		for _, tag := range user.GetInbounds() {
+			for _, t := range byTag[tag] {
+				if t.last == index+1 {
+					continue
+				}
+				t.last = index + 1
+				if err := prepareAccount(user, t.inbound.Protocol, &settings); err != nil {
+					log.Println("error for user", user.GetEmail(), ":", err)
+					continue
+				}
+				if account, ok := inboundAccount(t.inbound, settings); ok {
+					t.clients[user.GetEmail()] = account
+				}
+			}
+		}
+	}
+	for _, targets := range byTag {
+		for _, t := range targets {
+			t.inbound.mu.Lock()
+			t.inbound.clients = t.clients
+			t.inbound.mu.Unlock()
+		}
 	}
 }
 
 type inboundUpdate struct {
+	errors         []error
+	assignedAt     int // 1-based user index, zero means unassigned
 	accounts       []api.Account
 	removeEmailSet map[string]struct{}
 }
@@ -102,21 +154,48 @@ func (c *Config) buildInboundUpdates(users []*common.User) (map[string]*Inbound,
 		inboundByTag[inbound.Tag] = inbound
 	}
 
+	type target struct {
+		inbound *Inbound
+		update  *inboundUpdate
+	}
+	targets := make([]target, 0, len(inboundByTag))
 	updates := make(map[string]*inboundUpdate, len(inboundByTag))
-	for tag := range inboundByTag {
+	for tag, inbound := range inboundByTag {
 		updates[tag] = &inboundUpdate{
 			removeEmailSet: make(map[string]struct{}),
 		}
+		targets = append(targets, target{inbound, updates[tag]})
 	}
 
-	for _, user := range users {
-		settings, _ := setupUserAccount(user)
-		userInbounds := user.GetInbounds()
+	// Resolve duplicates before splitting grants and revocations. Preserve
+	// the input order of the final updates without modifying the request.
+	last := make(map[string]int, len(users))
+	for index, user := range users {
+		last[user.GetEmail()] = index
+	}
+	for index, user := range users {
+		if last[user.GetEmail()] != index {
+			continue
+		}
+		var settings api.ProxySettings
+		for _, tag := range user.GetInbounds() {
+			if update := updates[tag]; update != nil {
+				update.assignedAt = index + 1
+			}
+		}
 		userEmail := user.GetEmail()
 
-		for tag, inbound := range inboundByTag {
-			account, isActive := isActiveInbound(inbound, userInbounds, settings)
-			update := updates[tag]
+		for _, target := range targets {
+			inbound, update := target.inbound, target.update
+			var account api.Account
+			var isActive bool
+			if update.assignedAt == index+1 {
+				if err := prepareAccount(user, inbound.Protocol, &settings); err != nil {
+					update.errors = append(update.errors, fmt.Errorf("user %s on inbound %s: %w", userEmail, inbound.Tag, err))
+					continue
+				}
+				account, isActive = inboundAccount(inbound, settings)
+			}
 			if isActive {
 				update.accounts = append(update.accounts, account)
 			} else {
@@ -128,130 +207,24 @@ func (c *Config) buildInboundUpdates(users []*common.User) (map[string]*Inbound,
 	return inboundByTag, updates
 }
 
-func (c *Config) updateUsers(users []*common.User) {
+func (c *Config) updateUsers(users []*common.User) (bool, error) {
+	var hasUpdates bool
 	inboundByTag, updates := c.buildInboundUpdates(users)
+	var validationErr error
 	for tag, inbound := range inboundByTag {
 		update := updates[tag]
+		if validationErr == nil && len(update.errors) > 0 {
+			validationErr = update.errors[0]
+		}
+		// An omitted restart entry does not prove that the live removal succeeded.
+		hasUpdates = hasUpdates || len(update.accounts) > 0 || len(update.removeEmailSet) > 0
 		removeEmails := make([]string, 0, len(update.removeEmailSet))
 		for email := range update.removeEmailSet {
 			removeEmails = append(removeEmails, email)
 		}
 		inbound.updateUsers(update.accounts, removeEmails)
 	}
-}
-
-func (i *Inbound) syncUsers(users []*common.User) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-
-	// Clear existing clients map
-	i.clients = make(map[string]api.Account)
-
-	switch i.Protocol {
-	case Vmess:
-		for _, user := range users {
-			if user.GetProxies().GetVmess() == nil {
-				continue
-			}
-			if slices.Contains(user.Inbounds, i.Tag) {
-				account, err := api.NewVmessAccount(user)
-				if err != nil {
-					log.Println("error for user", user.GetEmail(), ":", err)
-					continue
-				}
-				i.clients[user.GetEmail()] = account
-			}
-		}
-
-	case Vless:
-		for _, user := range users {
-			if user.GetProxies().GetVless() == nil {
-				continue
-			}
-			if slices.Contains(user.Inbounds, i.Tag) {
-				account, err := api.NewVlessAccount(user)
-				if err != nil {
-					log.Println("error for user", user.GetEmail(), ":", err)
-					continue
-				}
-				i.clients[user.GetEmail()] = account
-			}
-		}
-
-	case Trojan:
-		for _, user := range users {
-			if user.GetProxies().GetTrojan() == nil {
-				continue
-			}
-			if slices.Contains(user.Inbounds, i.Tag) {
-				i.clients[user.GetEmail()] = api.NewTrojanAccount(user)
-			}
-		}
-
-	case Shadowsocks:
-		method, methodOk := i.Settings["method"].(string)
-		if methodOk && strings.HasPrefix(method, "2022-blake3") {
-			for _, user := range users {
-				if user.GetProxies().GetShadowsocks() == nil {
-					continue
-				}
-				if slices.Contains(user.Inbounds, i.Tag) {
-					account := api.NewShadowsocksAccount(user)
-					newAccount := checkShadowsocks2022(method, *account)
-					i.clients[user.GetEmail()] = &newAccount
-				}
-			}
-		} else {
-			for _, user := range users {
-				if user.GetProxies().GetShadowsocks() == nil {
-					continue
-				}
-				if slices.Contains(user.Inbounds, i.Tag) {
-					i.clients[user.GetEmail()] = classicShadowsocksAccount(i, api.NewShadowsocksTcpAccount(user))
-				}
-			}
-		}
-
-	case Hysteria:
-		for _, user := range users {
-			if user.GetProxies().GetHysteria() == nil {
-				continue
-			}
-			if slices.Contains(user.Inbounds, i.Tag) {
-				i.clients[user.GetEmail()] = api.NewHysteriaAccount(user)
-			}
-		}
-
-	case Masque:
-		for _, user := range users {
-			if user.GetProxies().GetMasque() == nil {
-				continue
-			}
-			if slices.Contains(user.Inbounds, i.Tag) {
-				if account := api.NewMasqueAccount(user); account != nil {
-					i.clients[user.GetEmail()] = account
-				}
-			}
-		}
-
-	case Wireguard:
-		for _, user := range users {
-			// No public key means no WireGuard account, as in setupUserAccount.
-			if user.GetProxies().GetWireguard().GetPublicKey() == "" {
-				continue
-			}
-			if slices.Contains(user.Inbounds, i.Tag) {
-				account, err := api.NewWireguardAccount(user)
-				if err != nil {
-					log.Println("error for user", user.GetEmail(), ":", err)
-					continue
-				}
-				if filtered, ok := i.wireguardAccountForInbound(account); ok {
-					i.clients[filtered.GetEmail()] = filtered
-				}
-			}
-		}
-	}
+	return hasUpdates, validationErr
 }
 
 func (i *Inbound) updateUser(account api.Account) {
@@ -370,22 +343,65 @@ func (i *Inbound) updateUsers(accounts []api.Account, removeEmails []string) {
 	}
 }
 
+// An ambiguous update needs a live retry even when the requested policy
+// matches the safe restart policy. Incomparable policies have no safe choice.
+type uncertainPeer struct {
+	*api.WireguardAccount
+	excludeFromRestart bool
+}
+
+func committedAccount(account api.Account) api.Account {
+	if peer, ok := account.(uncertainPeer); ok {
+		return peer.WireguardAccount
+	}
+	return account
+}
+
+func (i *Inbound) markUncertain(next *api.WireguardAccount) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	current := i.clients[next.GetEmail()]
+	previous, _ := committedAccount(current).(*api.WireguardAccount)
+	uncertain, _ := current.(uncertainPeer)
+	// Either policy could be live. Only restart with a policy covered by
+	// both, including any restrictions from earlier lost replies.
+	switch {
+	case uncertain.excludeFromRestart:
+		return
+	case narrowsPeer(previous, next):
+		uncertain.WireguardAccount = next
+	case narrowsPeer(next, previous):
+		uncertain.WireguardAccount = previous
+	default:
+		uncertain.WireguardAccount = previous
+		uncertain.excludeFromRestart = true
+	}
+	i.clients[next.GetEmail()] = uncertain
+}
+
 func (i *Inbound) hasAccount(account api.Account) bool {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 
+	return i.hasAccountLocked(account)
+}
+
+func (i *Inbound) hasAccountLocked(account api.Account) bool {
 	current, ok := i.clients[account.GetEmail()]
-	return ok && reflect.DeepEqual(current, account)
+	_, uncertain := current.(uncertainPeer)
+	return ok && !uncertain && reflect.DeepEqual(current, account)
 }
 
 func (i *Inbound) changedAccounts(accounts []api.Account) []api.Account {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 
-	changed := make([]api.Account, 0, len(accounts))
-	for _, account := range accounts {
-		current, ok := i.clients[account.GetEmail()]
-		if !ok || !reflect.DeepEqual(current, account) {
+	var changed []api.Account
+	for idx, account := range accounts {
+		if !i.hasAccountLocked(account) {
+			if changed == nil {
+				changed = make([]api.Account, 0, len(accounts)-idx)
+			}
 			changed = append(changed, account)
 		}
 	}
@@ -396,9 +412,7 @@ func (i *Inbound) removeUser(email string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
-	if i.clients != nil {
-		delete(i.clients, email)
-	}
+	delete(i.clients, email)
 }
 
 type Stats struct{}
@@ -536,7 +550,13 @@ func snapshotInboundForSerialization(inbound *Inbound) *Inbound {
 	case Wireguard:
 		peers := make([]*api.WireguardAccount, 0, len(inbound.clients))
 		for _, account := range inbound.clients {
-			if a, ok := account.(*api.WireguardAccount); ok {
+			if account == nil { // Pending removal, retained only for live retries.
+				continue
+			}
+			if peer, ok := account.(uncertainPeer); ok && peer.excludeFromRestart {
+				continue
+			}
+			if a, ok := committedAccount(account).(*api.WireguardAccount); ok {
 				peers = append(peers, a)
 			}
 		}
@@ -948,12 +968,9 @@ func (c *Config) sanitizeObservatorySelectors() {
 }
 
 func (c *Config) ApplyAPI(apiPort, metricPort int) (err error) {
-	// Remove the existing inbound with the API_INBOUND tag
-	for i, inbound := range c.InboundConfigs {
-		if inbound.Tag == "API_INBOUND" {
-			c.InboundConfigs = append(c.InboundConfigs[:i], c.InboundConfigs[i+1:]...)
-		}
-	}
+	c.InboundConfigs = slices.DeleteFunc(c.InboundConfigs, func(inbound *Inbound) bool {
+		return inbound.Tag == "API_INBOUND"
+	})
 
 	apiTag := "API"
 
@@ -1090,7 +1107,10 @@ func NewConfig(config string, exclude []string) (*Config, error) {
 		return nil, err
 	}
 
-	for _, i := range xrayConfig.InboundConfigs {
+	for index, i := range xrayConfig.InboundConfigs {
+		if i == nil {
+			return nil, fmt.Errorf("xray inbound %d is null", index)
+		}
 		excluded := slices.Contains(exclude, i.Tag)
 		if !excluded && i.Protocol == Shadowsocks {
 			method, ok := i.Settings["method"].(string)
