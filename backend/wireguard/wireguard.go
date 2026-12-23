@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
 	"github.com/pasarguard/node/config"
 	"github.com/pasarguard/node/pkg/logstream"
@@ -288,8 +289,10 @@ func (wg *WireGuard) restartLocked() error {
 	manager := wg.manager
 	wg.mu.Unlock()
 
-	if err := wg.finishRevokedPeers(context.Background()); err != nil {
-		return err
+	// Counter accounting is best effort during an explicit restart.
+	cleanupErr := wg.finishRevokedPeers(context.Background())
+	if cleanupErr != nil && !backend.IsRetryLater(cleanupErr) {
+		return cleanupErr
 	}
 
 	// ReplacePeers destroys every counter: count the traffic since the last stats tick first.
@@ -307,6 +310,14 @@ func (wg *WireGuard) restartLocked() error {
 
 	if err := manager.applyConfig(config, cfg.MTU); err != nil {
 		return fmt.Errorf("failed to reconfigure interface during restart: %w", err)
+	}
+
+	// The replacement excluded disabled peers, so they no longer need cleanup.
+	if len(wg.pendingCounters) > 0 {
+		wg.emitWarningLogf("wireguard restart removed disabled peers before final accounting completed: %v", cleanupErr)
+		for key := range wg.pendingCounters {
+			wg.retirePendingPeer(key)
+		}
 	}
 
 	// ReplacePeers re-created every peer, so their counters restarted at zero.
