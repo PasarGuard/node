@@ -81,6 +81,10 @@ func TestPlanLiveUpdate(t *testing.T) {
 			want: []liveStep{planRouting(), planRemove("block")},
 		},
 		{
+			name: "explicit default strategy keeps the handler",
+			next: livePlanJSON(planOutbounds(`{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "AsIs"}}`, planBlock), "["+planRule+"]"),
+		},
+		{
 			name: "default edited",
 			next: livePlanJSON(planOutbounds(`{"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIP"}}`, planBlock), "["+planRule+"]"),
 			want: []liveStep{planRemove("direct"), planAdd("direct")},
