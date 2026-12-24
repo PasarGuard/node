@@ -41,6 +41,12 @@ type OutboundTester interface {
 	TestOutbounds(ctx context.Context, request *common.OutboundTestRequest) (*common.OutboundTestResponse, error)
 }
 
+// LiveUserSyncer is implemented by backends whose SyncUsers may restart the core.
+type LiveUserSyncer interface {
+	// SyncUsersLive applies a full user snapshot without ever restarting the core.
+	SyncUsersLive(ctx context.Context, users []*common.User) error
+}
+
 // LiveConfigApplier is implemented by backends that can take some config
 // changes without restarting the core. Only *xray.Xray implements it.
 type LiveConfigApplier interface {

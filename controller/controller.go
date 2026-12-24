@@ -192,6 +192,7 @@ func (c *Controller) StartOrAttach(ctx context.Context, data *common.Backend) er
 				// Same config, backend healthy: this is a heartbeat. Just refresh.
 				log.Println("StartOrAttach: backend already running with same config, refreshing keep-alive.")
 				c.Connect(data.GetKeepAlive())
+				syncStartUsers(ctx, back, data)
 				return nil
 			}
 			// A backend can report started while it is broken (a WireGuard
@@ -203,6 +204,7 @@ func (c *Controller) StartOrAttach(ctx context.Context, data *common.Backend) er
 			c.activeData = data
 			c.mu.Unlock()
 			c.Connect(data.GetKeepAlive())
+			syncStartUsers(ctx, back, data)
 			return nil
 		} else {
 			// Config changed while core is running: panel is sending a new config.
@@ -224,6 +226,23 @@ func (c *Controller) StartOrAttach(ctx context.Context, data *common.Backend) er
 	}
 	c.Connect(data.GetKeepAlive())
 	return nil
+}
+
+// syncStartUsers applies the users of a Start to a backend that kept running. They can differ from what it
+// holds: updates get lost when the panel restarts, or while it cannot reach the node. The panel sends an
+// empty list when it delivers the users separately, so that changes nothing. A failure is only logged,
+// because the backend itself is fine and must not be restarted for it.
+func syncStartUsers(ctx context.Context, back backend.Backend, data *common.Backend) {
+	if len(data.GetUsers()) == 0 {
+		return
+	}
+	sync := back.SyncUsers
+	if live, ok := back.(backend.LiveUserSyncer); ok {
+		sync = live.SyncUsersLive
+	}
+	if err := sync(ctx, data.GetUsers()); err != nil {
+		log.Printf("StartOrAttach: could not apply all users to the running backend: %v", err)
+	}
 }
 
 // backendHealthy reports why a running backend cannot serve, or nil. It does not

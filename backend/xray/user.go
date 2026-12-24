@@ -533,7 +533,11 @@ func (x *Xray) SyncUsers(ctx context.Context, users []*common.User) error {
 		return err
 	}
 
-	return x.applyConfigWithRestart(ctx, candidate)
+	if err := x.syncUsersLive(ctx, candidate); err != nil {
+		log.Printf("full sync restarts xray: %v", err)
+		return x.applyConfigWithRestart(ctx, candidate)
+	}
+	return nil
 }
 
 func (x *Xray) applyConfigWithRestart(ctx context.Context, candidate *Config) error {
