@@ -60,6 +60,21 @@ func (x *XrayHandler) InboundUserAbsent(ctx context.Context, tag, email string) 
 	return len(users) == 0 || (len(users) == 1 && users[0].GetEmail() == "" && users[0].GetAccount() == nil), true
 }
 
+// InboundEmails lists the users an inbound of the running core holds.
+func (x *XrayHandler) InboundEmails(ctx context.Context, tag string) (map[string]struct{}, error) {
+	result, err := (*x.HandlerServiceClient).GetInboundUsers(ctx, &command.GetInboundUserRequest{Tag: tag})
+	if err != nil {
+		return nil, err
+	}
+	emails := make(map[string]struct{}, len(result.GetUsers()))
+	for _, user := range result.GetUsers() {
+		if user.GetEmail() != "" {
+			emails[user.GetEmail()] = struct{}{}
+		}
+	}
+	return emails, nil
+}
+
 func (x *XrayHandler) RemoveInboundUser(ctx context.Context, tag, email string) error {
 	operation, err := ToTypedMessage(&command.RemoveUserOperation{
 		Email: email,
