@@ -10,31 +10,73 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
 	"github.com/pasarguard/node/controller"
 )
 
 func (s *Service) SyncUser(stream grpc.ClientStreamingServer[common.User, common.Empty]) error {
-	backend, err := s.backend()
+	back, err := s.backend()
 	if err != nil {
 		return err
 	}
 
+	if batch, ok := back.(interface {
+		SyncUserBatch(context.Context, []*common.User) error
+	}); ok {
+		return syncUserBatches(stream, batch.SyncUserBatch)
+	}
+	return syncUserStream(stream, back.SyncUser)
+}
+
+// Keep the first user-specific error while draining later updates.
+// A fatal backend error takes precedence, even after a validation failure.
+func recordSyncError(ctx context.Context, first *error, err error) error {
+	if err == ctx.Err() {
+		if *first == nil {
+			*first = status.FromContextError(err).Err()
+		}
+		return nil
+	}
+	failure := status.Errorf(syncErrorCode(err), "failed to update user: %v", err)
+	if !backend.IsUserSyncError(err) {
+		return failure
+	}
+	if *first == nil {
+		*first = failure
+	}
+	return nil
+}
+
+func syncUserStream(stream grpc.ClientStreamingServer[common.User, common.Empty], syncUser func(context.Context, *common.User) error) error {
+	// Keep only the first user-specific failure while draining later updates.
+	var firstErr error
 	for {
 		user, err := stream.Recv()
-		if err != nil {
+		if err == io.EOF {
+			if firstErr != nil {
+				return firstErr
+			}
 			return stream.SendAndClose(&common.Empty{})
+		}
+		if err != nil {
+			return err
 		}
 
 		if user.GetEmail() == "" {
-			return errors.New("email is required")
+			if firstErr == nil {
+				firstErr = errors.New("email is required")
+			}
+			continue
 		}
 
 		log.Printf("Got user: %v", user.GetEmail())
 
-		if err = backend.SyncUser(stream.Context(), user); err != nil {
+		if err = syncUser(stream.Context(), user); err != nil {
 			log.Printf("Error syncing user: %v", err)
-			return status.Errorf(codes.Internal, "failed to update user: %v", err)
+			if fatal := recordSyncError(stream.Context(), &firstErr, err); fatal != nil {
+				return fatal
+			}
 		}
 	}
 }
@@ -46,7 +88,7 @@ func (s *Service) SyncUsers(ctx context.Context, users *common.Users) (*common.E
 	}
 
 	if err := backend.SyncUsers(ctx, users.GetUsers()); err != nil {
-		return nil, err
+		return nil, syncUsersError(err)
 	}
 
 	return nil, nil
@@ -88,7 +130,7 @@ func (s *Service) SyncUsersChunked(stream grpc.ClientStreamingServer[common.User
 	}
 
 	if err := controller.ApplyChunkedUserUpdate(stream.Context(), backend, users); err != nil {
-		return status.Errorf(codes.Internal, "failed to update users: %v", err)
+		return status.Errorf(syncErrorCode(err), "failed to update users: %v", err)
 	}
 
 	return stream.SendAndClose(&common.Empty{})

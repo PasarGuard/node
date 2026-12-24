@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net"
 
+	"github.com/xtls/xray-core/app/proxyman/command"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/proxy/wireguard"
 
@@ -64,4 +66,22 @@ func NewWireguardAccount(user *common.User) (*WireguardAccount, error) {
 		PreSharedKey: pskHex,
 		AllowedIPs:   allowed,
 	}, nil
+}
+
+// LiveWireguardPeer returns nil unless Xray confirms this email's live peer.
+func (x *XrayHandler) LiveWireguardPeer(ctx context.Context, tag, email string) *WireguardAccount {
+	if email == "" {
+		return nil
+	}
+	result, err := (*x.HandlerServiceClient).GetInboundUsers(ctx, &command.GetInboundUserRequest{Tag: tag, Email: email})
+	users := result.GetUsers()
+	if err != nil || len(users) != 1 || users[0].GetEmail() != email || users[0].GetAccount() == nil {
+		return nil
+	}
+	message, err := users[0].GetAccount().GetInstance()
+	peer, ok := message.(*wireguard.PeerConfig)
+	if err != nil || !ok {
+		return nil
+	}
+	return &WireguardAccount{PublicKey: peer.PublicKey, PreSharedKey: peer.PreSharedKey, AllowedIPs: peer.AllowedIps}
 }

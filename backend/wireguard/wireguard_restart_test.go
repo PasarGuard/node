@@ -1,6 +1,8 @@
 package wireguard
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -10,6 +12,53 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
+
+func TestWireGuardRestartWithUnreadDisabledPeer(t *testing.T) {
+	wg, kernel, alice, _ := batchFixture(t)
+	key := wg.peerStore.GetByEmail("alice").PublicKey
+	bob := wg.peerStore.GetByEmail("bob").PublicKey
+	kernel.move(t, alice, 42)
+	wg.updateConnectedPeers(t.Context())
+
+	writeErr := errors.New("replacement failed")
+	wg.manager.client = &fakeWGClient{
+		deviceFn: func(string) (*wgtypes.Device, error) { return nil, errors.New("read unavailable") },
+		configureDeviceFn: func(name string, cfg wgtypes.Config) error {
+			if !cfg.ReplacePeers {
+				return kernel.ConfigureDevice(name, cfg)
+			}
+			if len(cfg.Peers) != 1 || cfg.Peers[0].PublicKey != bob {
+				t.Fatalf("expected replacement with only Bob, got %+v", cfg)
+			}
+			if writeErr != nil {
+				return writeErr
+			}
+			return kernel.ConfigureDevice(name, cfg)
+		},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := wg.UpdateUsers(ctx, []*common.User{{Email: "alice"}, counterTestUser("carol", alice, "10.74.0.4/32")})
+	if err != context.Canceled || wg.pendingCounters[key] != "alice" {
+		t.Fatalf("expected a disabled peer pending cleanup, got pending=%v err=%v", wg.pendingCounters, err)
+	}
+
+	if err := wg.Restart(); !errors.Is(err, writeErr) || wg.pendingCounters[key] != "alice" {
+		t.Fatalf("expected replacement failure with pending cleanup preserved, got pending=%v err=%v", wg.pendingCounters, err)
+	}
+	writeErr = nil
+	if err := wg.Restart(); err != nil {
+		t.Fatalf("restart with unread counters: %v", err)
+	}
+	if len(wg.pendingCounters) != 0 || len(kernel.peers) != 1 || kernel.peers[bob] == nil {
+		t.Fatalf("expected only Bob after replacement, got pending=%v peers=%v", wg.pendingCounters, kernel.peers)
+	}
+	report := wg.statsTracker.GetUsersStats(t.Context(), true).Stats
+	if len(report) != 2 || report[0].Name != "alice" || report[0].Value != 42 ||
+		report[1].Name != "alice" || report[1].Value != 42 {
+		t.Fatalf("expected previously sampled traffic in both directions, got %v", report)
+	}
+}
 
 func TestWireGuardRestartConcurrentWithShutdown(t *testing.T) {
 	privateKey, publicKey, err := GenerateKeyPair()

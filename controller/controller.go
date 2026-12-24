@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/pasarguard/node/backend"
+	"github.com/pasarguard/node/backend/mtproto"
 	"github.com/pasarguard/node/backend/wireguard"
 	"github.com/pasarguard/node/backend/xray"
 	"github.com/pasarguard/node/common"
@@ -20,7 +21,7 @@ import (
 	"github.com/pasarguard/node/pkg/sysstats"
 )
 
-const NodeVersion = "0.5.7"
+const NodeVersion = "0.5.8"
 
 // keepAliveGrace is added to the configured keep-alive so a panel whose
 // health interval equals keep_alive does not trip the watchdog on jitter.
@@ -311,6 +312,16 @@ func (c *Controller) StartBackend(ctx context.Context, backend *common.Backend) 
 			return err
 		}
 		c.backend = newBackend
+	case common.BackendType_MTPROTO:
+		config, err := mtproto.NewConfig(backend.GetConfig())
+		if err != nil {
+			return err
+		}
+		newBackend, err := mtproto.New(ctx, c.cfg, config, backend.GetUsers())
+		if err != nil {
+			return err
+		}
+		c.backend = newBackend
 	default:
 		return errors.New("invalid backend type")
 	}
@@ -366,8 +377,9 @@ func (c *Controller) recordSystemStats(ctx context.Context) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	var sampler sysstats.Sampler
 	collect := func() {
-		stats, err := sysstats.GetSystemStats(ctx)
+		stats, err := sampler.Sample(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return

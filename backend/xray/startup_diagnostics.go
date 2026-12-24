@@ -88,6 +88,20 @@ func (c *Core) EnableStartupDiagnostics(tailSize int) {
 	c.startupMu.Lock()
 	defer c.startupMu.Unlock()
 
+	c.enableStartupDiagnosticsLocked(tailSize)
+}
+
+// enableStartupDiagnostics resets the diagnostics for the process of the given log generation,
+// in the same critical section, so a line of an older process cannot slip in between.
+func (c *Core) enableStartupDiagnostics(tailSize int, generation uint64) {
+	c.startupMu.Lock()
+	defer c.startupMu.Unlock()
+
+	c.enableStartupDiagnosticsLocked(tailSize)
+	c.startupGeneration = generation
+}
+
+func (c *Core) enableStartupDiagnosticsLocked(tailSize int) {
 	if tailSize <= 0 {
 		tailSize = c.startupLogSize
 	}
@@ -132,6 +146,23 @@ func (c *Core) RecordStartupLog(line string) {
 	c.startupMu.Lock()
 	defer c.startupMu.Unlock()
 
+	c.recordStartupLogLocked(line)
+}
+
+// recordStartupLogFrom records a startup line printed by the process of the given log
+// generation. It reports false, recording nothing, when a newer process has started.
+func (c *Core) recordStartupLogFrom(generation uint64, line string) bool {
+	c.startupMu.Lock()
+	defer c.startupMu.Unlock()
+
+	if c.startupGeneration != generation {
+		return false
+	}
+	c.recordStartupLogLocked(line)
+	return true
+}
+
+func (c *Core) recordStartupLogLocked(line string) {
 	if !c.startupDiagnosticsEnabled {
 		return
 	}
@@ -172,6 +203,19 @@ func (c *Core) RecordRuntimeLog(line string) {
 	c.runtimeLogs.add(line)
 }
 
+// recordRuntimeLogFrom is RecordRuntimeLog for a line printed by the process of the given log
+// generation. It reports false, recording nothing, when a newer process has started.
+func (c *Core) recordRuntimeLogFrom(generation uint64, line string) bool {
+	c.runtimeMu.Lock()
+	defer c.runtimeMu.Unlock()
+
+	if c.runtimeGeneration != generation {
+		return false
+	}
+	c.runtimeLogs.add(line)
+	return true
+}
+
 func (c *Core) RuntimeLogTail(n int) []string {
 	c.runtimeMu.RLock()
 	defer c.runtimeMu.RUnlock()
@@ -181,7 +225,21 @@ func (c *Core) RuntimeLogTail(n int) []string {
 	return c.runtimeLogs.tail(n)
 }
 
+// isStartupFailureLog reports whether line, printed before Xray's API answers, means that
+// Xray failed to start. Access entries and Info/Debug lines never do.
 func isStartupFailureLog(line string) bool {
+	// Access entries describe client connections. A destination such as
+	// "tcp:fatal-error.example:443" says nothing about whether Xray started.
+	if isAccessLogEntry(line) {
+		return false
+	}
+	// Info and Debug lines are per-connection details, e.g. "proxy/freedom: failed to open
+	// connection to ...", which appear as soon as clients reconnect. A failed start shows up
+	// as Xray's "Failed to start:" message, a panic, or a Warning/Error line.
+	if strings.Contains(line, "[Info]") || strings.Contains(line, "[Debug]") {
+		return false
+	}
+
 	lower := strings.ToLower(line)
 
 	// Client authentication/rejection logs can include "invalid" and are not startup-fatal.

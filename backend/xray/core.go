@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	nodeLogger "github.com/pasarguard/node/logger"
@@ -37,12 +38,18 @@ type Core struct {
 	startupFailure            string
 	startupDiagnosticsEnabled bool
 	runtimeLogs               *startupLogRing
-	unixSocketPaths           []string
-	logger                    *nodeLogger.Logger
-	cancelFunc                context.CancelFunc
-	mu                        sync.Mutex
-	startupMu                 sync.RWMutex
-	runtimeMu                 sync.RWMutex
+	// Each Start gets a new log generation, so the log pump of a process that is gone
+	// cannot write into the diagnostics or the tail of the next one.
+	logGenerations    uint64 // guarded by mu
+	logGeneration     atomic.Uint64
+	startupGeneration uint64 // guarded by startupMu
+	runtimeGeneration uint64 // guarded by runtimeMu
+	unixSocketPaths   []string
+	logger            *nodeLogger.Logger
+	cancelFunc        context.CancelFunc
+	mu                sync.Mutex
+	startupMu         sync.RWMutex
+	runtimeMu         sync.RWMutex
 }
 
 func NewXRayCore(executablePath, assetsPath, configPath string, logBufferSize, startupLogTailSize int) (*Core, error) {
@@ -223,11 +230,16 @@ func (c *Core) Start(xConfig *Config, debugMode bool) error {
 		return errors.New("xray is started already")
 	}
 
+	c.logGenerations++
+	generation := c.logGenerations
+	c.logGeneration.Store(generation)
+
 	c.runtimeMu.Lock()
 	c.runtimeLogs.reset()
+	c.runtimeGeneration = generation
 	c.runtimeMu.Unlock()
 
-	c.EnableStartupDiagnostics(c.startupLogSize)
+	c.enableStartupDiagnostics(c.startupLogSize, generation)
 	c.setStartupLogPhase()
 
 	// Clean up any orphaned xray processes before starting new one
@@ -263,8 +275,31 @@ func (c *Core) Start(xConfig *Config, debugMode bool) error {
 		return err
 	}
 
+	// Both pipe readers hand their lines to the pump, which writes them to the log
+	// sinks from its own goroutine, so a stalled log file cannot block Xray's output.
+	logger := c.logger
+	pump := newLogPump(logPumpSize, func(line pumpedLine) {
+		if line.stderr {
+			log.Printf("xray stderr: %s", line.text)
+		}
+		c.writePumpedLine(logger, generation, line)
+	})
+
+	// Xray prints Go panics and fatal runtime errors to stderr. Without this
+	// they were discarded and a crash only showed up as an exit status.
+	// os/exec copies into a non-file writer from its own goroutine and Wait
+	// returns after that copy ends, so the crash text is queued before
+	// handleProcessExit runs. WaitDelay bounds the wait if a leftover child
+	// keeps the pipe open.
+	stderr := newStderrWriter(func(line string) {
+		pump.push(pumpedLine{text: line, stderr: true, startup: c.isStartupLogPhase()})
+	})
+	cmd.Stderr = stderr
+	cmd.WaitDelay = time.Second
+
 	cmd.Stdin = bytes.NewBuffer(bytesConfig)
 	if err = cmd.Start(); err != nil {
+		pump.closeAndWait(0)
 		return err
 	}
 	c.process = cmd
@@ -276,19 +311,31 @@ func (c *Core) Start(xConfig *Config, debugMode bool) error {
 	c.waitDone = make(chan struct{})
 	c.unixSocketPaths = socketPaths
 
-	// Wait for the process to exit to prevent zombie processes
-	waitDone := c.waitDone
-	go func() {
-		waitErr := cmd.Wait()
-		close(waitDone)
-		c.handleProcessExit(cmd, waitErr)
-	}()
-
 	ctxCore, cancel := context.WithCancel(context.Background())
 	c.cancelFunc = cancel
 
 	// Start capturing process logs
-	go c.captureProcessLogs(ctxCore, stdout)
+	stdoutDone := make(chan struct{})
+	go func() {
+		defer close(stdoutDone)
+		c.captureProcessLogs(ctxCore, stdout, pump)
+	}()
+
+	// Wait for the process to exit to prevent zombie processes
+	waitDone := c.waitDone
+	go func() {
+		waitErr := cmd.Wait()
+		stderr.Flush()
+		// Wait closes the stdout pipe, so the reader ends right after it.
+		select {
+		case <-stdoutDone:
+		case <-time.After(logPumpDrainTimeout):
+		}
+		// Queued lines, the crash text among them, are written before the exit message.
+		pump.closeAndWait(logPumpDrainTimeout)
+		close(waitDone)
+		c.handleProcessExit(cmd, waitErr)
+	}()
 
 	return nil
 }

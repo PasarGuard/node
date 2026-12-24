@@ -4,10 +4,11 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
 )
 
-func (wg *WireGuard) syncUsersFull(users []*common.User) error {
+func (wg *WireGuard) syncUsersFull(ctx context.Context, users []*common.User) error {
 	normalizedUsers := normalizeUsers(users)
 	existingByKey := wg.buildExistingPeersByKeySnapshot()
 
@@ -21,6 +22,43 @@ func (wg *WireGuard) syncUsersFull(users []*common.User) error {
 		return err
 	}
 
+	if err := wg.finishRevokedPeers(context.WithoutCancel(ctx)); err != nil {
+		if !backend.IsRetryLater(err) {
+			return err
+		}
+		// Avoid ReplacePeers until the disabled peers are accounted for.
+		// Still enforce removals and same-owner policy reductions in place.
+		// Treat absent owners as explicit revocations. Deferring a new key
+		// must also protect its owner's old key and any occupied prefixes.
+		touched := make(map[string]struct{}, len(existingByKey))
+		for _, old := range existingByKey {
+			touched[old.Email] = struct{}{}
+		}
+		var blocked []string
+		for key, next := range desiredPeers {
+			old := existingByKey[key]
+			if old == nil || old.Email != next.Email || !allowedIPsCovered(old, next) {
+				blocked = append(blocked, key)
+				if old != nil {
+					delete(touched, old.Email)
+				}
+			}
+		}
+		if len(blocked) > 0 {
+			deferPeerChanges(existingByKey, desiredPeers, touched, blocked)
+		}
+		safe, buildErr := wg.buildSyncDiff(existingByKey, desiredPeers)
+		if buildErr != nil {
+			return buildErr
+		}
+		if len(safe.RemoveKeys) > 0 {
+			wg.samplePeersLocked(context.WithoutCancel(ctx), true, nil)
+		}
+		if applyErr := wg.applyPartialDiff(safe); applyErr != nil {
+			return applyErr
+		}
+		return err
+	}
 	if !diff.Changed {
 		return nil
 	}
@@ -37,7 +75,8 @@ func (wg *WireGuard) syncUsersFull(users []*common.User) error {
 	wg.mu.RUnlock()
 
 	// ReplacePeers destroys every counter: count the traffic since the last stats tick first.
-	wg.samplePeersLocked(context.Background(), true)
+	// The complete snapshot is authoritative even if the caller disconnects.
+	wg.samplePeersLocked(context.WithoutCancel(ctx), true, nil)
 
 	if err := manager.ApplyPeersReplaceAll(peerConfigs); err != nil {
 		return fmt.Errorf("failed to apply full peer snapshot: %w", err)
@@ -52,6 +91,13 @@ func (wg *WireGuard) syncUsersFull(users []*common.User) error {
 		}
 	}
 
+	wg.ownershipMu.Lock()
+	defer wg.ownershipMu.Unlock()
+	for _, peer := range diff.UpsertPeers {
+		wg.statsTracker.SetOwner(peer.PublicKey.String(), peer.Email)
+	}
+	// ReplacePeers rewrote every peer, so no record can be stale.
+	wg.unverifiedPeers = nil
 	removedKeys := wg.peerStore.ReplaceAll(validTargetPeers)
 	for _, key := range removedKeys {
 		wg.statsTracker.RemoveStats(key)
