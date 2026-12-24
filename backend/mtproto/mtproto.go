@@ -49,7 +49,7 @@ type MTProto struct {
 	// refreshMu serializes stats refreshes, so snapshots reach tracker in
 	// the order telemt produced them; it guards refresh. Stats readers never
 	// take syncMu.
-	refreshMu sync.Mutex
+	refreshMu syncLock
 	refresh   refreshState
 	// statsClock is the time source of refreshes; nil means time.Now.
 	statsClock func() time.Time

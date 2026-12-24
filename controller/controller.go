@@ -21,7 +21,7 @@ import (
 	"github.com/pasarguard/node/pkg/sysstats"
 )
 
-const NodeVersion = "0.5.7"
+const NodeVersion = "0.5.8"
 
 // keepAliveGrace is added to the configured keep-alive so a panel whose
 // health interval equals keep_alive does not trip the watchdog on jitter.
@@ -377,8 +377,9 @@ func (c *Controller) recordSystemStats(ctx context.Context) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	var sampler sysstats.Sampler
 	collect := func() {
-		stats, err := sysstats.GetSystemStats(ctx)
+		stats, err := sampler.Sample(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return

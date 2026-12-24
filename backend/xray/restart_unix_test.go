@@ -355,3 +355,93 @@ func TestRestartHoldsUserSyncsUntilTheXrayAPIIsUp(t *testing.T) {
 		t.Fatalf("%d of %d removed user-inbound pairs are still accepted by xray", live, len(removed)*len(tags))
 	}
 }
+
+func TestRestartCandidateKeepsInvalidAccountAndRevokesOthers(t *testing.T) {
+	stats := &fakeStatsService{}
+	stats.healthy.Store(true)
+	x := newFakeCoreXray(t, stats)
+	x.config.InboundConfigs = []*Inbound{{Tag: "vless", Protocol: Vless, Settings: map[string]any{}}}
+	alice, bob := recordingUser("alice", "vless"), recordingUser("bob", "vless")
+	x.config.syncUsers([]*common.User{alice, bob})
+	alice.Proxies.Vless.Id = "bad"
+	bob.Inbounds = nil
+	if err := x.UpdateUsersAndRestart(t.Context(), []*common.User{alice}); err == nil || x.core.Started() {
+		t.Fatal("invalid input alone should not restart Xray")
+	}
+	if err := x.UpdateUsersAndRestart(t.Context(), []*common.User{alice, bob}); err == nil {
+		t.Fatal("expected invalid UUID error")
+	}
+	if _, ok := cachedClient(x, "vless", "alice"); !ok {
+		t.Fatal("lost valid account")
+	}
+	if _, ok := cachedClient(x, "vless", "bob"); ok {
+		t.Fatal("revocation skipped")
+	}
+}
+
+func TestRestartEnforcesUncachedRevocationDespiteValidationError(t *testing.T) {
+	stats := &fakeStatsService{}
+	stats.healthy.Store(true)
+	x := newFakeCoreXray(t, stats)
+	x.config.InboundConfigs = []*Inbound{{Tag: "vless", Protocol: Vless, Settings: map[string]any{}}}
+	invalid := recordingUser("alice", "vless")
+	invalid.Proxies.Vless.Id = "bad"
+	if err := x.UpdateUsersAndRestart(t.Context(), []*common.User{invalid, recordingUser("bob")}); err == nil || !x.core.Started() {
+		t.Fatalf("expected restart and validation error, got %v", err)
+	}
+}
+
+func TestLostReductionDoesNotWidenPolicyOnRestart(t *testing.T) {
+	x, s := newWireguardXray(t)
+	key := wireguardKey(1)
+	x.config.syncUsers([]*common.User{wireguardUser("alice", key, "", "10.0.0.0/24")})
+	next := wireguardUser("alice", key, "", "10.0.0.2/32")
+	s.commitBeforeError = true
+	s.addErr = status.Error(codes.Unavailable, "reply lost")
+	s.rejectNextAdd()
+	if err := x.SyncUser(t.Context(), next); err == nil || t.Context().Err() != nil {
+		t.Fatalf("unexpected result %v", err)
+	}
+	live := x.handler.LiveWireguardPeer(t.Context(), "wg", "alice")
+	if live == nil || len(live.AllowedIPs) != 1 || live.AllowedIPs[0] != "10.0.0.2/32" {
+		t.Fatal("reduction was not committed")
+	}
+	s.takeOrdered()
+	stats := &fakeStatsService{}
+	stats.healthy.Store(true)
+	restarted := newFakeCoreXray(t, stats)
+	restarted.cfg.Debug = true
+	clone, err := x.config.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.setConfig(clone)
+	if err := restarted.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(restarted.core.configPath, "xray.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Inbounds []struct {
+			Settings struct{ Peers []api.WireguardAccount }
+		}
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	peers := cfg.Inbounds[0].Settings.Peers
+	if len(peers) != 1 || len(peers[0].AllowedIPs) != 1 || peers[0].AllowedIPs[0] != "10.0.0.2/32" {
+		t.Fatalf("restart policy: %+v", peers)
+	}
+	x.setConfig(clone)
+	if err := x.SyncUser(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	assertOrdered(t, s.takeOrdered(), "wg:add")
+	if err := x.SyncUser(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	assertOrdered(t, s.takeOrdered())
+}

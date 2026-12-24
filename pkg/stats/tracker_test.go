@@ -2,8 +2,13 @@ package stats
 
 import (
 	"context"
+	"fmt"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 )
 
 func updateSample(tracker *Tracker, publicKey, email string, rx, tx int64, endpointIP string) {
@@ -30,10 +35,10 @@ func TestStatsTracker_GetStats(t *testing.T) {
 	}
 
 	for _, s := range resp.Stats {
-		if s.Type == "downlink" && s.Value != 1000 {
+		if s.Type == "uplink" && s.Value != 1000 {
 			t.Errorf("Expected rx=1000, got %d", s.Value)
 		}
-		if s.Type == "uplink" && s.Value != 2000 {
+		if s.Type == "downlink" && s.Value != 2000 {
 			t.Errorf("Expected tx=2000, got %d", s.Value)
 		}
 	}
@@ -48,10 +53,10 @@ func TestStatsTracker_GetStatsReset(t *testing.T) {
 
 	resp := tracker.GetStats(ctx, []string{"key1"}, true)
 	for _, s := range resp.Stats {
-		if s.Type == "downlink" && s.Value != 2000 {
+		if s.Type == "uplink" && s.Value != 2000 {
 			t.Errorf("Expected rx=2000, got %d", s.Value)
 		}
-		if s.Type == "uplink" && s.Value != 4000 {
+		if s.Type == "downlink" && s.Value != 4000 {
 			t.Errorf("Expected tx=4000, got %d", s.Value)
 		}
 	}
@@ -200,10 +205,10 @@ func TestStatsTracker_ReaddAfterDeletePreservesPendingDelta(t *testing.T) {
 
 	resp := tracker.GetStats(ctx, []string{"key1"}, false)
 	for _, s := range resp.Stats {
-		if s.Type == "downlink" && s.Value != 1100 {
+		if s.Type == "uplink" && s.Value != 1100 {
 			t.Errorf("Expected pending plus new rx=1100, got %d", s.Value)
 		}
-		if s.Type == "uplink" && s.Value != 2200 {
+		if s.Type == "downlink" && s.Value != 2200 {
 			t.Errorf("Expected pending plus new tx=2200, got %d", s.Value)
 		}
 	}
@@ -220,9 +225,9 @@ func TestStatsTracker_ReaddAfterDeletePreservesPendingDelta(t *testing.T) {
 func pullTotals(tracker *Tracker) (rx, tx int64) {
 	for _, s := range tracker.GetUsersStats(context.Background(), true).Stats {
 		switch s.Type {
-		case "downlink":
-			rx += s.Value
 		case "uplink":
+			rx += s.Value
+		case "downlink":
 			tx += s.Value
 		}
 	}
@@ -445,5 +450,335 @@ func TestStatsTracker_UpdateStatsBatchEmptyNoop(t *testing.T) {
 	resp := tracker.GetUsersStats(ctx, false)
 	if len(resp.Stats) != 0 {
 		t.Fatalf("expected 0 stats after empty batch updates, got %d", len(resp.Stats))
+	}
+}
+
+func TestTransfersRestoreNamedTrafficAndCoalesceHistory(t *testing.T) {
+	tracker := New()
+	ctx := t.Context()
+	keys := []string{"key"}
+	for i := int64(0); i < 100; i++ {
+		updateSample(tracker, "key", "alice", i*3+1, 0, "")
+		tracker.SetOwner("key", "bob")
+		updateSample(tracker, "key", "bob", i*3+3, 0, "")
+		tracker.SetOwner("key", "alice")
+	}
+	if got := tracker.GetUsersStats(ctx, false).Stats; len(got) != 2 {
+		t.Errorf("got %d stats for two owners", len(got))
+	}
+	for _, reset := range []bool{false, true} {
+		got := tracker.GetStats(ctx, keys, reset).Stats
+		if len(got) != 1 || got[0].Name != "alice" || got[0].Value != 100 {
+			t.Fatalf("alice pending = %v", got)
+		}
+	}
+	got := tracker.GetUsersStats(ctx, true).Stats
+	if len(got) != 1 || got[0].Name != "bob" || got[0].Value != 200 {
+		t.Fatalf("remaining traffic = %v", got)
+	}
+	tracker.SetOwner("key", "bob")
+	if len(tracker.GetStats(ctx, keys, false).Stats) != 0 {
+		t.Fatal("reset traffic returned twice")
+	}
+}
+
+func TestSetOwnerAfterDeletedEntryCleanup(t *testing.T) {
+	for _, restore := range []bool{true, false} {
+		st := New()
+		updateSample(st, "key", "alice", 10, 0, "")
+		st.SetOwner("key", "bob")
+		st.RemoveStats("key")
+		st.CleanupDeletedEntries()
+		if restore {
+			st.SetOwner("key", "alice")
+			got := st.GetStats(t.Context(), []string{"key"}, false).Stats
+			if len(got) != 1 || got[0].Name != "alice" || got[0].Value != 10 {
+				t.Errorf("restored stats: %v", got)
+			}
+		}
+		updateSample(st, "key", "alice", 5, 0, "")
+		st.SetOwner("key", "carol")
+		got := st.GetUsersStats(t.Context(), true).Stats
+		if len(got) != 1 || got[0].Name != "alice" || got[0].Value != 15 {
+			t.Fatalf("expected 15 bytes for alice, got %v", got)
+		}
+		if len(st.GetUsersStats(t.Context(), false).Stats) != 0 {
+			t.Fatal("traffic counted twice")
+		}
+	}
+}
+
+func TestDelayedResetDistinctOwners(t *testing.T) {
+	const owners = 50000
+	st := New()
+	for i := range owners {
+		email := strconv.Itoa(i)
+		st.SetOwner("k", email)
+		updateSample(st, "k", email, int64(i+1), 0, "")
+	}
+	if len(st.retired) != owners-1 {
+		t.Fatalf("pending balances: %d", len(st.retired))
+	}
+	st.RemoveStats("k")
+	st.CleanupDeletedEntries()
+	for _, reset := range []bool{false, true} {
+		seen := make(map[string]bool, owners)
+		for _, s := range st.GetUsersStats(t.Context(), reset).Stats {
+			if s.Value != 1 || seen[s.Name] {
+				t.Fatalf("incorrect balance: %v", s)
+			}
+			seen[s.Name] = true
+		}
+		if len(seen) != owners {
+			t.Fatalf("reported %d balances", len(seen))
+		}
+	}
+	if st.retired != nil || len(st.stats) != 0 {
+		t.Fatal("reset retained reported balances")
+	}
+}
+
+func TestConcurrentOwnerChangesAndCollection(t *testing.T) {
+	st := New()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 10000 {
+			email := []string{"alice", "bob"}[i%2]
+			st.SetOwner("k", email)
+			updateSample(st, "k", email, int64(i+1), 0, "")
+		}
+	}()
+	totals := map[string]int64{}
+	collect := func() {
+		for _, s := range st.GetUsersStats(t.Context(), true).Stats {
+			totals[s.Name] += s.Value
+		}
+	}
+	for {
+		select {
+		case <-done:
+			collect()
+			if totals["alice"] != 5000 || totals["bob"] != 5000 {
+				t.Fatalf("totals %v", totals)
+			}
+			return
+		default:
+			collect()
+		}
+	}
+}
+
+func TestOversizedResetKeepsRetiredAndCurrentBalances(t *testing.T) {
+	st := New()
+	updateSample(st, "key", "alice", 42, 0, "")
+	st.SetOwner("key", "bob")
+	updateSample(st, "key", "bob", 47, 0, "")
+	updateSample(st, "gone", "carol", 0, 9, "")
+	st.RemoveStats("gone")
+	size := proto.Size(st.GetUsersStats(t.Context(), false))
+	got := map[string]int64{}
+	first, err := st.GetUsersStatsLimited(t.Context(), true, size-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Stats) == 0 || len(first.Stats) == 3 || proto.Size(first) > size-1 {
+		t.Fatalf("partial reply has %d stats, %d bytes", len(first.Stats), proto.Size(first))
+	}
+	for _, stat := range first.Stats {
+		got[stat.Name] += stat.Value
+	}
+	// The balances left out stay pending for the next poll.
+	rest, err := st.GetUsersStatsLimited(t.Context(), true, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Stats)+len(rest.Stats) != 3 {
+		t.Fatalf("stats across polls: %d + %d", len(first.Stats), len(rest.Stats))
+	}
+	for _, stat := range rest.Stats {
+		got[stat.Name] += stat.Value
+	}
+	if got["alice"] != 42 || got["bob"] != 5 || got["carol"] != 9 {
+		t.Fatalf("balances across polls: %v", got)
+	}
+	if len(st.GetUsersStats(t.Context(), false).Stats) != 0 {
+		t.Fatal("duplicate traffic after reset")
+	}
+	if _, ok := st.stats["gone"]; ok {
+		t.Fatal("reported deleted peer was kept")
+	}
+}
+
+func TestUsersStatsResetKeepsBalanceThatCannotFit(t *testing.T) {
+	st := New()
+	huge := strings.Repeat("x", 64)
+	updateSample(st, "huge", huge, 42, 0, "")
+	updateSample(st, "key", "alice", 7, 0, "")
+	only := New()
+	updateSample(only, "key", "alice", 7, 0, "")
+	limit := proto.Size(only.GetUsersStats(t.Context(), false))
+	for range 2 {
+		reply, err := st.GetUsersStatsLimited(t.Context(), true, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if proto.Size(reply) > limit {
+			t.Fatalf("reply of %d bytes exceeds the limit", proto.Size(reply))
+		}
+	}
+	// The reset never discards the balance no reply can carry: an
+	// unlimited caller still collects it, and nothing else is repeated.
+	got := st.GetUsersStats(t.Context(), true).Stats
+	if len(got) != 1 || got[0].Name != huge || got[0].Value != 42 {
+		t.Fatalf("pending after limited resets: %v", got)
+	}
+	if _, logged := st.oversized["huge"]; !logged {
+		t.Fatal("oversized balance was not reported in the log")
+	}
+}
+
+func TestUsersStatsResetDrainsOverGRPCLimit(t *testing.T) {
+	const limit = 64 << 20
+	st := New()
+	// Reuse a long name across distinct keys so the encoded response crosses
+	// the limit without allocating a 64 MiB wire buffer in the test.
+	former := strings.Repeat("x", 1<<20)
+	for i := range 64 {
+		key := strconv.Itoa(i)
+		updateSample(st, key, former, 1, 0, "")
+		st.SetOwner(key, "current")
+		updateSample(st, key, "current", 2, 0, "")
+	}
+	retired, current, polls := 0, 0, 0
+	for {
+		reply, err := st.GetUsersStatsLimited(t.Context(), true, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(reply.Stats) == 0 {
+			break
+		}
+		if polls++; polls > 3 {
+			t.Fatal("reset does not drain")
+		}
+		if size := proto.Size(reply); size > limit {
+			t.Fatalf("reply of %d bytes exceeds the limit", size)
+		}
+		for _, s := range reply.Stats {
+			if s.Value != 1 {
+				t.Fatalf("unexpected delta: %d", s.Value)
+			}
+			if s.Name == former {
+				retired++
+			} else if s.Name == "current" {
+				current++
+			}
+		}
+	}
+	if polls < 2 || retired != 64 || current != 64 {
+		t.Fatalf("polls=%d retired=%d current=%d", polls, retired, current)
+	}
+}
+
+// A balance a limited reset leaves pending is offered first on the next
+// poll, so new former-owner balances arriving every poll cannot starve it.
+func TestLimitedResetDeliversCarriedBalanceFirst(t *testing.T) {
+	st := New()
+	updateSample(st, "key", "alice", 7, 0, "")
+	only := New()
+	updateSample(only, "key", "alice", 7, 0, "")
+	limit := proto.Size(only.GetUsersStats(t.Context(), false))
+	delivered := false
+	for i := range 4 {
+		// A same-sized former-owner balance appears before every poll.
+		key, name := fmt.Sprintf("r%02d", i), fmt.Sprintf("rxx%02d", i)
+		updateSample(st, key, name, 7, 0, "")
+		st.SetOwner(key, "other")
+		reply, err := st.GetUsersStatsLimited(t.Context(), true, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(reply.Stats) != 1 || proto.Size(reply) > limit {
+			t.Fatalf("poll %d: reply %v", i, reply.Stats)
+		}
+		delivered = delivered || reply.Stats[0].Name == "alice"
+	}
+	if !delivered {
+		t.Fatal("active balance starved behind new former-owner balances")
+	}
+}
+
+// Carried balances are offered longest waiting first, whatever their kind,
+// so a backlog of former-owner balances cannot keep leapfrogging an active
+// balance that has waited longer.
+func TestLimitedResetDeliversOldestCarriedBalance(t *testing.T) {
+	st := New()
+	updateSample(st, "key", "alice", 7, 0, "")
+	retire := func(i int) {
+		key, name := fmt.Sprintf("r%02d", i), fmt.Sprintf("rxx%02d", i)
+		updateSample(st, key, name, 7, 0, "")
+		st.SetOwner(key, "other")
+	}
+	retire(0)
+	retire(1)
+	only := New()
+	updateSample(only, "key", "alice", 7, 0, "")
+	limit := proto.Size(only.GetUsersStats(t.Context(), false))
+	delivered := -1
+	for i := range 4 {
+		if i > 0 {
+			retire(i + 1)
+		}
+		reply, err := st.GetUsersStatsLimited(t.Context(), true, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(reply.Stats) != 1 || proto.Size(reply) > limit {
+			t.Fatalf("poll %d: reply %v", i, reply.Stats)
+		}
+		if reply.Stats[0].Name == "alice" && delivered < 0 {
+			delivered = i
+		}
+	}
+	// Alice and one former-owner balance are both left out of the first
+	// poll; at worst that balance goes first, and Alice goes next.
+	if delivered < 0 || delivered > 2 {
+		t.Fatalf("active balance delivered at poll %d", delivered)
+	}
+}
+
+// A carried balance keeps its place in the queue when its key changes owner
+// and the balance moves to the former owner's ledger.
+func TestLimitedResetKeepsPriorityAcrossOwnerChange(t *testing.T) {
+	st := New()
+	updateSample(st, "key", "alice", 7, 0, "")
+	retire := func(i int) {
+		key, name := fmt.Sprintf("r%02d", i), fmt.Sprintf("rxx%02d", i)
+		updateSample(st, key, name, 7, 0, "")
+		st.SetOwner(key, "other")
+	}
+	retire(0)
+	only := New()
+	updateSample(only, "key", "alice", 7, 0, "")
+	limit := proto.Size(only.GetUsersStats(t.Context(), false))
+	first, err := st.GetUsersStatsLimited(t.Context(), true, limit)
+	if err != nil || len(first.Stats) != 1 {
+		t.Fatalf("first poll: %v %v", first, err)
+	}
+	if first.Stats[0].Name == "alice" {
+		t.Skip("alice went first; nothing was carried")
+	}
+	// Alice is carried. Her key moves to bob, and newer balances arrive.
+	st.SetOwner("key", "bob")
+	for i := 1; i <= 5; i++ {
+		retire(i)
+	}
+	next, err := st.GetUsersStatsLimited(t.Context(), true, limit)
+	if err != nil || len(next.Stats) != 1 {
+		t.Fatalf("second poll: %v %v", next, err)
+	}
+	if next.Stats[0].Name != "alice" {
+		t.Fatalf("carried balance lost its place after the owner change: got %s", next.Stats[0].Name)
 	}
 }

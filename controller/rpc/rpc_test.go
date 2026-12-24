@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
 	"github.com/pasarguard/node/config"
 	"github.com/pasarguard/node/controller"
@@ -251,7 +252,6 @@ func TestGRPC_SyncUsers(t *testing.T) {
 			},
 			Shadowsocks: &common.Shadowsocks{
 				Password: "try a random string",
-				Method:   "aes-256-gcm",
 			},
 		},
 	}
@@ -281,7 +281,6 @@ func TestGRPC_SyncUsers(t *testing.T) {
 			},
 			Shadowsocks: &common.Shadowsocks{
 				Password: "try a random string",
-				Method:   "aes-256-gcm",
 			},
 		},
 	}
@@ -333,7 +332,6 @@ func TestGRPC_SyncUsersChunked(t *testing.T) {
 				Proxies: &common.Proxy{
 					Shadowsocks: &common.Shadowsocks{
 						Password: "try a random string",
-						Method:   "aes-256-gcm",
 					},
 				},
 			},
@@ -455,5 +453,48 @@ func TestGRPC_KeepAliveTimeout(t *testing.T) {
 		log.Println("info error: ", err)
 	} else {
 		t.Fatal("expected session ID error")
+	}
+}
+
+type userStream struct {
+	grpc.ClientStreamingServer[common.User, common.Empty]
+	users []*common.User
+	done  bool
+}
+
+func (s *userStream) Context() context.Context { return sharedTestCtx.ctxWithSession }
+func (s *userStream) Recv() (*common.User, error) {
+	if len(s.users) == 0 {
+		s.done = true
+		return nil, io.EOF
+	}
+	user := s.users[0]
+	s.users = s.users[1:]
+	return user, nil
+}
+
+func TestSyncUserContinuesAfterInvalidUUID(t *testing.T) {
+	stream := &userStream{users: []*common.User{
+		{Email: "bad-uuid", Inbounds: []string{"VLESS TCP REALITY"}, Proxies: &common.Proxy{Vless: &common.Vless{Id: "bad"}}},
+		{Email: "revoke-next"},
+	}}
+	err := sharedTestCtx.service.(*Service).SyncUser(stream)
+	if status.Code(err) != codes.Internal || !stream.done {
+		t.Fatalf("expected validation failure after reading all users, got %v, finished=%v", err, stream.done)
+	}
+}
+
+func TestSyncUserContinuesAfterRemovalError(t *testing.T) {
+	stream := &userStream{users: []*common.User{{Email: "alice"}, {Email: "bob"}}}
+	var revoked string
+	err := syncUserStream(stream, func(_ context.Context, user *common.User) error {
+		if user.Email == "alice" {
+			return backend.UserRemovalError("unconfirmed removal")
+		}
+		revoked = user.Email
+		return nil
+	})
+	if status.Code(err) != codes.Internal || !stream.done || revoked != "bob" {
+		t.Fatalf("revoked %q, finished=%v, error=%v", revoked, stream.done, err)
 	}
 }

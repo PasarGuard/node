@@ -50,9 +50,9 @@ func startShadowsocks2022Client(t *testing.T, exe string, serverPort int, passwo
 	clientConfig := fmt.Sprintf(`{
 		"log": {"loglevel": "warning"},
 		"inbounds": [{"listen": "127.0.0.1", "port": %d, "protocol": "socks", "settings": {"auth": "noauth", "udp": false}}],
-		"outbounds": [{"protocol": "shadowsocks", "settings": {"servers": [
-			{"address": "127.0.0.1", "port": %d, "method": %q, "password": %q}
-		]}}]
+		"outbounds": [{"protocol": "shadowsocks", "settings": {
+			"address": "127.0.0.1", "port": %d, "method": %q, "password": %q
+		}}]
 	}`, socksPort, serverPort, shadowsocks2022TestMethod, password)
 
 	path := filepath.Join(t.TempDir(), "client.json")

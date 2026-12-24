@@ -144,7 +144,6 @@ func TestMain(m *testing.M) {
 			},
 			Shadowsocks: &common.Shadowsocks{
 				Password: "try a random string",
-				Method:   "aes-256-gcm",
 			},
 		},
 	}
@@ -170,7 +169,6 @@ func TestMain(m *testing.M) {
 			},
 			Shadowsocks: &common.Shadowsocks{
 				Password: "try a random string",
-				Method:   "aes-256-gcm",
 			},
 		},
 	}
@@ -324,7 +322,6 @@ func TestREST_SyncUsersChunked(t *testing.T) {
 				Proxies: &common.Proxy{
 					Shadowsocks: &common.Shadowsocks{
 						Password: "try a random string",
-						Method:   "aes-256-gcm",
 					},
 				},
 			},

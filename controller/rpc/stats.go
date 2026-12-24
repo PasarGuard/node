@@ -5,6 +5,7 @@ import (
 
 	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
+	statspkg "github.com/pasarguard/node/pkg/stats"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -23,6 +24,10 @@ func (s *Service) GetStats(ctx context.Context, request *common.StatRequest) (*c
 		return nil, err
 	}
 
+	// Bound read-only polls too, so a large snapshot still gets a reply.
+	if request.GetType() == common.StatType_UsersStat {
+		ctx = context.WithValue(ctx, statspkg.ResponseLimitKey{}, maxMsgSize)
+	}
 	stats, err := backend.GetStats(ctx, request)
 	if err != nil {
 		err = common.InterceptNotFound(err)

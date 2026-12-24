@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"time"
 
 	"github.com/pasarguard/node/common"
 	"github.com/pasarguard/node/config"
@@ -13,7 +14,15 @@ import (
 	"github.com/pasarguard/node/pkg/tlsutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 )
+
+var (
+	panelKeepaliveEnforcement = keepalive.EnforcementPolicy{MinTime: 5 * time.Second, PermitWithoutStream: true}
+	panelKeepalive            = keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 20 * time.Second}
+)
+
+const maxMsgSize = 64 << 20
 
 type Service struct {
 	common.UnimplementedNodeServiceServer
@@ -34,10 +43,11 @@ func StartGRPCListener(tlsConfig *tls.Config, addr string, cfg *config.Config) (
 
 	// Create the gRPC server with conditional middleware
 	// Set max message size to 64MB to handle large configs and user data
-	const maxMsgSize = 64 * 1024 * 1024 // 64MB
 	opts := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(maxMsgSize),
 		grpc.MaxSendMsgSize(maxMsgSize),
+		grpc.KeepaliveEnforcementPolicy(panelKeepaliveEnforcement),
+		grpc.KeepaliveParams(panelKeepalive),
 		grpc.UnaryInterceptor(ConditionalMiddleware(s)),
 		grpc.StreamInterceptor(ConditionalStreamMiddleware(s)),
 	}
