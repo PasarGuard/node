@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -134,6 +135,30 @@ func TestGRPC_GetBackendStats(t *testing.T) {
 		t.Fatalf("Failed to get backend stats: %v", err)
 	}
 	log.Println(backStats)
+}
+
+func TestGRPC_TestOutbounds(t *testing.T) {
+	ctx, cancel := context.WithTimeout(sharedTestCtx.ctxWithSession, 5*time.Second)
+	defer cancel()
+
+	request := &common.OutboundTestRequest{
+		Outbounds: `[{"tag":"node","protocol":"vless","settings":{"address":"127.0.0.1","port":` + strconv.Itoa(servicePort) + `}}]`,
+		Tags:      []string{"node"},
+		Mode:      "tcp",
+		Url:       "https://example.com",
+	}
+	response, err := sharedTestCtx.client.TestOutbounds(ctx, request)
+	if err != nil {
+		t.Fatalf("Failed to test outbounds: %v", err)
+	}
+	if result := response.GetResults()[0]; !result.GetSuccess() || result.GetMode() != "tcp" {
+		t.Fatalf("Unexpected result: %v", result)
+	}
+
+	request.Mode = "ping"
+	if _, err := sharedTestCtx.client.TestOutbounds(ctx, request); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Unknown mode: err = %v, want InvalidArgument", err)
+	}
 }
 
 func TestGRPC_GetOutboundsStats(t *testing.T) {

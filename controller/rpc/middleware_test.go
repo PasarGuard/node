@@ -20,6 +20,7 @@ func TestRoutingMethodsAreBackendGated(t *testing.T) {
 		"/service.NodeService/ListRoutingRules",
 		"/service.NodeService/GetBalancerInfo",
 		"/service.NodeService/TestRoute",
+		"/service.NodeService/TestOutbounds",
 		"/service.NodeService/AddRoutingRule",
 		"/service.NodeService/RemoveRoutingRule",
 		"/service.NodeService/OverrideBalancerTarget",

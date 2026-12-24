@@ -87,6 +87,37 @@ message LatencyResponse {
   repeated Latency latencies = 1;
 }
 
+// Live outbound test. The node loads the outbounds into a temporary core, so
+// they do not have to be saved and the running core is not touched.
+message OutboundTestRequest {
+  string outbounds = 1;        // JSON array with all outbounds of the config, first one first
+  repeated string tags = 2;    // outbounds to test, at most 16
+  string mode = 3;             // "tcp" | "http" | "real"
+  string url = 4;              // requested in http and real mode
+  string dns = 5;              // JSON dns section of the config, may be empty
+  uint32 timeout = 6;          // seconds per outbound
+}
+
+// Delays are in milliseconds.
+message OutboundTestResult {
+  string tag = 1;
+  bool success = 2;
+  string error = 3;
+  // The test that ran. It is "http" instead of "tcp" when there is no TCP port to dial, and "background"
+  // when this is the last observatory result, because a test would cut a running WireGuard tunnel.
+  string mode = 4;
+  int64 delay = 5;
+  int64 tls_delay = 6;
+  int64 first_byte_delay = 7;
+  uint32 http_status = 8;
+  string exit_ip = 9;
+  string exit_country = 10;
+}
+
+message OutboundTestResponse {
+  repeated OutboundTestResult results = 1;
+}
+
 message BackendStatsResponse {
     uint32 num_goroutine = 1;
     uint32 num_gc = 2;
@@ -240,6 +271,7 @@ service NodeService {
 
   rpc GetStats (StatRequest) returns (StatResponse) {}
   rpc GetOutboundsLatency (LatencyRequest) returns (LatencyResponse) {}
+  rpc TestOutbounds (OutboundTestRequest) returns (OutboundTestResponse) {}
 
   rpc GetUserOnlineStats (StatRequest) returns (OnlineStatResponse) {}
   rpc GetUserOnlineIpListStats(StatRequest) returns (StatsOnlineIpListResponse) {}

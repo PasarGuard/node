@@ -26,7 +26,8 @@ type Xray struct {
 	cancelFunc context.CancelFunc
 	mu         sync.RWMutex
 	syncMu     sync.Mutex
-	closed     bool // set by Shutdown under mu
+	testMu     sync.Mutex // held while an outbound test runs its own core, never with the others
+	closed     bool       // set by Shutdown under mu
 }
 
 var errXrayShutdown = errors.New("xray backend is shut down")
