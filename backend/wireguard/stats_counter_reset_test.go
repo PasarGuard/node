@@ -166,9 +166,9 @@ func TestPeerCounterResetsReportEachByteOnce(t *testing.T) {
 		}
 		for _, stat := range resp.GetStats() {
 			switch stat.GetType() {
-			case "downlink":
-				reportedRx += stat.GetValue()
 			case "uplink":
+				reportedRx += stat.GetValue()
+			case "downlink":
 				reportedTx += stat.GetValue()
 			}
 		}

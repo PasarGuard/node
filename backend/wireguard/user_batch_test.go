@@ -565,7 +565,7 @@ func TestPendingCleanupConfirmsAbsenceWithSecondDump(t *testing.T) {
 			}
 			var got int64
 			for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {
-				if s.Name == "alice" && s.Type == "downlink" {
+				if s.Name == "alice" && s.Type == "uplink" {
 					got += s.Value
 				}
 			}
@@ -963,7 +963,7 @@ func TestPendingCleanupKeepsSamplesWhenConfirmationFails(t *testing.T) {
 	}
 	var got int64
 	for _, s := range wg.statsTracker.GetUsersStats(t.Context(), true).Stats {
-		if s.Name == "alice" && s.Type == "downlink" {
+		if s.Name == "alice" && s.Type == "uplink" {
 			got += s.Value
 		}
 	}

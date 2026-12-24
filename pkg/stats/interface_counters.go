@@ -49,20 +49,20 @@ func (t *InterfaceCountersTracker) Delta(currentRx, currentTx int64, reset bool)
 }
 
 func appendDeltaStats(stats []*common.Stat, name, link string, rx, tx int64) []*common.Stat {
-	if tx > 0 {
+	if rx > 0 {
 		stats = append(stats, &common.Stat{
 			Name:  name,
 			Type:  "uplink",
 			Link:  link,
-			Value: tx,
+			Value: rx,
 		})
 	}
-	if rx > 0 {
+	if tx > 0 {
 		stats = append(stats, &common.Stat{
 			Name:  name,
 			Type:  "downlink",
 			Link:  link,
-			Value: rx,
+			Value: tx,
 		})
 	}
 
