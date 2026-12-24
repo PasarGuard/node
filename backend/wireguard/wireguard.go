@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pasarguard/node/backend"
 	"github.com/pasarguard/node/common"
 	"github.com/pasarguard/node/config"
 	"github.com/pasarguard/node/pkg/logstream"
@@ -47,6 +48,13 @@ type WireGuard struct {
 	statsTracker *stats.Tracker
 	peerStore    *PeerStore
 
+	pendingCounters map[wgtypes.Key]string // revoked keys awaiting final sampling, guarded by syncMu
+	// Keys whose live allowed IPs may differ from their record after a failed
+	// write that could not be read back. Guarded by syncMu. The next diff that
+	// keeps such a key rewrites its full config, so an unchanged replay cannot
+	// be mistaken for a no-op.
+	unverifiedPeers map[wgtypes.Key]struct{}
+
 	// Tickers
 	updateTicker  *time.Ticker
 	cleanupTicker *time.Ticker
@@ -60,6 +68,8 @@ type WireGuard struct {
 	version        string
 	mu             sync.RWMutex
 	state          lifecycleState
+	ownershipMu    sync.RWMutex // pairs a user lookup with its tracker read during peer transfers
+	interfaceMu    sync.Mutex   // orders interface reads and baseline updates
 	interfaceStats *stats.InterfaceCountersTracker
 	shutdownOnce   sync.Once
 	syncMu         sync.Mutex
@@ -279,8 +289,14 @@ func (wg *WireGuard) restartLocked() error {
 	manager := wg.manager
 	wg.mu.Unlock()
 
+	// Counter accounting is best effort during an explicit restart.
+	cleanupErr := wg.finishRevokedPeers(context.Background())
+	if cleanupErr != nil && !backend.IsRetryLater(cleanupErr) {
+		return cleanupErr
+	}
+
 	// ReplacePeers destroys every counter: count the traffic since the last stats tick first.
-	wg.samplePeersLocked(context.Background(), true)
+	wg.samplePeersLocked(context.Background(), true, nil)
 
 	log.Println("dynamically reconfiguring wireguard interface")
 	wg.emitInfoLogf("dynamically reconfiguring wireguard interface")
@@ -294,6 +310,14 @@ func (wg *WireGuard) restartLocked() error {
 
 	if err := manager.applyConfig(config, cfg.MTU); err != nil {
 		return fmt.Errorf("failed to reconfigure interface during restart: %w", err)
+	}
+
+	// The replacement excluded disabled peers, so they no longer need cleanup.
+	if len(wg.pendingCounters) > 0 {
+		wg.emitWarningLogf("wireguard restart removed disabled peers before final accounting completed: %v", cleanupErr)
+		for key := range wg.pendingCounters {
+			wg.retirePendingPeer(key)
+		}
 	}
 
 	// ReplacePeers re-created every peer, so their counters restarted at zero.

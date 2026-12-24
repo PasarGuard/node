@@ -2,6 +2,8 @@ package wireguard
 
 import (
 	"sync"
+
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 // PeerStore manages the runtime state of WireGuard peers.
@@ -149,4 +151,26 @@ func (ps *PeerStore) GetEmailMap() map[string]string {
 		snapshot[key] = peer.Email
 	}
 	return snapshot
+}
+
+// The sampler holds syncMu across the batch so peer ownership cannot change.
+func (ps *PeerStore) emailForKey(key string) (string, bool) {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	peer, ok := ps.peers[key]
+	if !ok {
+		return "", false
+	}
+	return peer.Email, true
+}
+
+// keyForEmail avoids copying a peer's AllowedIPs when planning removals.
+func (ps *PeerStore) keyForEmail(email string) (string, wgtypes.Key, bool) {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	key := ps.emailToKey[email]
+	if peer := ps.peers[key]; peer != nil {
+		return key, peer.PublicKey, true
+	}
+	return "", wgtypes.Key{}, false
 }

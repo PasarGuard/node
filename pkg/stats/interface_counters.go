@@ -48,12 +48,7 @@ func (t *InterfaceCountersTracker) Delta(currentRx, currentTx int64, reset bool)
 	return deltaRx, deltaTx
 }
 
-func buildDeltaStats(name, link string, rx, tx int64) []*common.Stat {
-	if rx == 0 && tx == 0 {
-		return nil
-	}
-
-	stats := make([]*common.Stat, 0, 2)
+func appendDeltaStats(stats []*common.Stat, name, link string, rx, tx int64) []*common.Stat {
 	if rx > 0 {
 		stats = append(stats, &common.Stat{
 			Name:  name,
@@ -75,5 +70,8 @@ func buildDeltaStats(name, link string, rx, tx int64) []*common.Stat {
 }
 
 func BuildInterfaceStats(name, link string, rx, tx int64) []*common.Stat {
-	return buildDeltaStats(name, link, rx, tx)
+	if rx == 0 && tx == 0 {
+		return nil
+	}
+	return appendDeltaStats(make([]*common.Stat, 0, 2), name, link, rx, tx)
 }

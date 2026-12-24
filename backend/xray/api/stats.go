@@ -145,6 +145,9 @@ func buildStatResponse(queryStats []*command.Stat) *common.StatResponse {
 			continue
 		}
 
+		if stats.Stats == nil {
+			stats.Stats = make([]*common.Stat, 0, len(queryStats))
+		}
 		stats.Stats = append(stats.Stats, &common.Stat{
 			Name:  name,
 			Type:  statType,
@@ -157,13 +160,12 @@ func buildStatResponse(queryStats []*command.Stat) *common.StatResponse {
 }
 
 func parseStatName(raw string) (name, link, statType string, ok bool) {
-	parts := strings.Split(raw, ">>>")
-	if len(parts) < 4 {
+	_, rest, _ := strings.Cut(raw, ">>>")
+	name, rest, _ = strings.Cut(rest, ">>>")
+	link, rest, _ = strings.Cut(rest, ">>>")
+	statType, _, _ = strings.Cut(rest, ">>>")
+	if name == "" || link == "" || statType == "" {
 		return "", "", "", false
 	}
-	if parts[1] == "" || parts[2] == "" || parts[3] == "" {
-		return "", "", "", false
-	}
-
-	return parts[1], parts[2], parts[3], true
+	return name, link, statType, true
 }

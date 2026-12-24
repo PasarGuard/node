@@ -99,3 +99,39 @@ func TestUpdateConnectedPeersSkipsStaleHandshakePeers(t *testing.T) {
 		}
 	}
 }
+
+// A controlled cancellation point avoids sleeps and races with the sampler.
+type cancelAfterChecks struct {
+	context.Context
+	cancel    context.CancelFunc
+	remaining int
+}
+
+func (c *cancelAfterChecks) Err() error {
+	c.remaining--
+	if c.remaining == 0 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestSamplingCancellationDiscardsBatch(t *testing.T) {
+	device := &wgtypes.Device{Peers: make([]wgtypes.Peer, 512)}
+	for i := range device.Peers {
+		device.Peers[i].LastHandshakeTime = time.Now()
+		device.Peers[i].ReceiveBytes = 1
+	}
+	wg := newCounterTestWG(t, &fakeWGClient{deviceFn: func(string) (*wgtypes.Device, error) { return device, nil }})
+	wg.peerStore.Init([]*PeerInfo{{Email: "alice"}})
+	for _, checks := range []int{3, 6, 7} {
+		ctx, cancel := context.WithCancel(t.Context())
+		wg.updateConnectedPeers(&cancelAfterChecks{ctx, cancel, checks})
+		if ctx.Err() == nil {
+			t.Error("cancellation point not reached")
+		}
+		cancel()
+		if got := wg.statsTracker.GetUsersStats(t.Context(), true); len(got.Stats) != 0 {
+			t.Fatalf("partial sample: %v", got)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,7 +87,7 @@ func TestApplyConfigLiveKeepsOpenConnections(t *testing.T) {
 		{"same config again", configWith(liveDirect, "")},
 		{"new outbound and rule", configWith(liveDirect+", "+liveBlock, liveRuleToBlock)},
 		{"edited outbound", configWith(liveDirect+", "+liveBlockHTTP, liveRuleToBlock)},
-		{"edited default outbound", configWith(liveDirectAsIs+", "+liveBlockHTTP, liveRuleToBlock)},
+		{"explicit default strategy", configWith(liveDirectAsIs+", "+liveBlockHTTP, liveRuleToBlock)},
 	}
 	for _, update := range updates {
 		applied, err := back.ApplyConfigLive(ctx, update.config, nil)
@@ -94,6 +95,14 @@ func TestApplyConfigLiveKeepsOpenConnections(t *testing.T) {
 			t.Fatalf("%s: ApplyConfigLive = %v, %v; want applied", update.name, applied, err)
 		}
 		requireFlowing(t, stream, "after a live update: "+update.name)
+	}
+
+	// A real edit replaces the handler. Xray v26.12.22 closes streams on
+	// that handler, so verify that the replacement serves new connections.
+	useIP := strings.Replace(liveDirectAsIs, "AsIs", "UseIP", 1)
+	applied, err := back.ApplyConfigLive(ctx, configWith(useIP+", "+liveBlockHTTP, liveRuleToBlock), nil)
+	if err != nil || !applied {
+		t.Fatalf("edited default outbound: ApplyConfigLive = %v, %v; want applied", applied, err)
 	}
 
 	rules, err := back.ListRoutingRules(ctx)
@@ -114,7 +123,7 @@ func TestApplyConfigLiveKeepsOpenConnections(t *testing.T) {
 		t.Fatalf("xray restarted during the live updates: pid %d, then %d", pid, got)
 	}
 
-	moved := fmt.Sprintf(liveSessionConfig, netutil.FindFreePort(), liveDirectAsIs+", "+liveBlockHTTP, liveRuleToBlock)
+	moved := fmt.Sprintf(liveSessionConfig, netutil.FindFreePort(), useIP+", "+liveBlockHTTP, liveRuleToBlock)
 	if applied, err := back.ApplyConfigLive(ctx, moved, nil); err != nil || applied {
 		t.Fatalf("inbound change: ApplyConfigLive = %v, %v; want a restart request", applied, err)
 	}

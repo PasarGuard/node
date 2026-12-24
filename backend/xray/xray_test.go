@@ -61,7 +61,6 @@ func TestXrayBackend(t *testing.T) {
 			},
 			Shadowsocks: &common.Shadowsocks{
 				Password: "try a random string",
-				Method:   "aes-128-gcm",
 			},
 		},
 	}
@@ -87,7 +86,6 @@ func TestXrayBackend(t *testing.T) {
 			},
 			Shadowsocks: &common.Shadowsocks{
 				Password: "try a random string",
-				Method:   "aes-256-gcm",
 			},
 		},
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -34,10 +35,9 @@ func (s liveStep) String() string {
 	}
 }
 
-// xray's RemoveOutbound only drops the handler from its tag table and never
-// closes it. These protocols keep nothing running in the handler itself, so an
-// outbound of theirs can be removed or replaced live. Any other protocol
-// (wireguard, masque, or one added to xray later) needs a restart.
+// Older Xray versions leave removed handlers running, so only replace
+// protocols without background work. Xray v26.12.22 closes removed handlers
+// and their active connections, making redundant replacements disruptive.
 var outboundProtocolsSafeToRemove = map[string]struct{}{
 	"freedom":     {},
 	"direct":      {},
@@ -254,7 +254,7 @@ func parseLiveOutbounds(raw any) ([]liveOutbound, error) {
 		}
 		seen[tag] = struct{}{}
 
-		data, err := json.Marshal(obj)
+		data, err := json.Marshal(outboundForComparison(obj))
 		if err != nil {
 			return nil, err
 		}
@@ -264,13 +264,39 @@ func parseLiveOutbounds(raw any) ([]liveOutbound, error) {
 	return out, nil
 }
 
+// Freedom defaults to AsIs. Normalize only the comparison copy so the
+// panel config and the settings sent to Xray stay intact.
+func outboundForComparison(obj map[string]any) map[string]any {
+	protocol, _ := obj["protocol"].(string)
+	if protocol != "freedom" && protocol != "direct" {
+		return obj
+	}
+	settings, ok := obj["settings"].(map[string]any)
+	if !ok {
+		return obj
+	}
+	strategy, _ := settings["domainStrategy"].(string)
+	if len(settings) > 0 && strings.ToLower(strategy) != "asis" {
+		return obj
+	}
+	obj = maps.Clone(obj)
+	if len(settings) <= 1 {
+		delete(obj, "settings")
+	} else {
+		settings = maps.Clone(settings)
+		delete(settings, "domainStrategy")
+		obj["settings"] = settings
+	}
+	return obj
+}
+
 func outboundSafeToRemove(protocol string, settings any) bool {
 	if _, ok := outboundProtocolsSafeToRemove[protocol]; !ok {
 		return false
 	}
 	// A VLESS outbound with reverse keeps its reverse connection up, and one
 	// with testpre keeps opening connections ahead of use. Both stop only on
-	// the Close that RemoveOutbound never calls.
+	// the Close call that older Xray versions omit.
 	return protocol != "vless" || !hasSetValue(settings, "reverse", "testpre")
 }
 

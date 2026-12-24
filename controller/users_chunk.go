@@ -14,19 +14,23 @@ func BuildUsersFromChunks(chunks map[uint64][]*common.User, lastIndex uint64, sa
 		return nil, fmt.Errorf("missing final chunk indicator")
 	}
 
-	users := make([]*common.User, 0)
+	total := 0
 	for i := uint64(0); i <= lastIndex; i++ {
 		chunkUsers, ok := chunks[i]
 		if !ok {
 			return nil, fmt.Errorf("missing chunk index %d", i)
 		}
-		users = append(users, chunkUsers...)
+		total += len(chunkUsers)
 	}
 
-	if len(users) == 0 {
+	if total == 0 {
 		return nil, fmt.Errorf("no users received")
 	}
 
+	users := make([]*common.User, 0, total)
+	for i := uint64(0); i <= lastIndex; i++ {
+		users = append(users, chunks[i]...)
+	}
 	return users, nil
 }
 

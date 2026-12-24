@@ -7,6 +7,24 @@ import (
 	"github.com/xtls/xray-core/infra/conf"
 )
 
+func TestNewConfigShadowsocksMethodValidationHonorsExclusions(t *testing.T) {
+	for _, method := range []string{`"unsupported"`, `123`} {
+		t.Run(method, func(t *testing.T) {
+			raw := `{"inbounds":[{"tag":"static","protocol":"shadowsocks","settings":{"method":` + method + `}}]}`
+			if _, err := NewConfig(raw, nil); err == nil {
+				t.Fatal("NewConfig accepted an invalid managed Shadowsocks method")
+			}
+			cfg, err := NewConfig(raw, []string{"static"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cfg.InboundConfigs[0].exclude {
+				t.Fatal("NewConfig did not mark the inbound as excluded")
+			}
+		})
+	}
+}
+
 func TestSanitizeAPIServices(t *testing.T) {
 	required := []string{"HandlerService", "LoggerService", "StatsService", "RoutingService"}
 	cases := []struct {

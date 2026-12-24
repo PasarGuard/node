@@ -24,20 +24,54 @@ func isAccessLog(log string) bool {
 	return strings.Contains(log, " accepted tcp:") || strings.Contains(log, " accepted udp:")
 }
 
-func (c *Core) detectLogType(log string) {
-	if c.logger == nil {
-		return
+// isAccessLogEntry reports whether line is an Xray access-log entry, accepted or rejected:
+// "[date time] from <source> accepted|rejected ...". It compares fields because Xray writes
+// two spaces after "rejected" when the entry has no destination.
+func isAccessLogEntry(line string) bool {
+	fields := strings.Fields(line)
+	for i := 0; i < len(fields) && i < 3; i++ {
+		if fields[i] == "from" {
+			return i+2 < len(fields) && (fields[i+2] == "accepted" || fields[i+2] == "rejected")
+		}
 	}
-
-	if isAccessLog(log) {
-		c.logger.Log(nodeLogger.LogInfo, log)
-		return
-	}
-
-	c.logger.Log(nodeLogger.LogError, log)
+	return false
 }
 
-func (c *Core) captureProcessLogs(ctx context.Context, pipe io.Reader) {
+func (c *Core) detectLogType(log string) {
+	writeLogFile(c.logger, log)
+}
+
+// writeLogFile writes an Xray output line to the access or the error log file.
+func writeLogFile(logger *nodeLogger.Logger, line string) {
+	if logger == nil {
+		return
+	}
+
+	if isAccessLog(line) {
+		logger.Log(nodeLogger.LogInfo, line)
+		return
+	}
+
+	logger.Log(nodeLogger.LogError, line)
+}
+
+// writePumpedLine records a line from the log pump. logger and generation belong to the process
+// that printed the line: the pump can outlive Stop, and after the next Start its lines must not
+// reach the new process's diagnostics, runtime tail or log stream.
+func (c *Core) writePumpedLine(logger *nodeLogger.Logger, generation uint64, line pumpedLine) {
+	var current bool
+	if line.startup {
+		current = c.recordStartupLogFrom(generation, line.text)
+	} else {
+		current = c.recordRuntimeLogFrom(generation, line.text)
+	}
+	if current && c.logs != nil {
+		c.logs.Publish(line.text)
+	}
+	writeLogFile(logger, line.text)
+}
+
+func (c *Core) captureProcessLogs(ctx context.Context, pipe io.Reader, pump *logPump) {
 	scanner := bufio.NewScanner(pipe)
 	bufp := bufPool.Get().(*[]byte)
 	scanner.Buffer(*bufp, 1024*1024)
@@ -48,12 +82,7 @@ func (c *Core) captureProcessLogs(ctx context.Context, pipe io.Reader) {
 		case <-ctx.Done():
 			return // Exit gracefully if stop signal received
 		default:
-			output := scanner.Text()
-			if c.isStartupLogPhase() {
-				c.captureStartupLogLine(output)
-				continue
-			}
-			c.captureRuntimeLogLine(output)
+			pump.push(pumpedLine{text: scanner.Text(), startup: c.isStartupLogPhase()})
 		}
 	}
 }

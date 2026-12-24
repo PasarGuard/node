@@ -18,6 +18,10 @@ const (
 	LogCritical LogLevel = "Critical"
 )
 
+// DisabledLog is the value Xray accepts for "access" or "error" to turn that log off.
+// It is not a file name.
+const DisabledLog = "none"
+
 type Logger struct {
 	outputLogs    bool
 	accessLogFile *os.File
@@ -33,8 +37,10 @@ func New(outputLogs bool) *Logger {
 	}
 }
 
+// openLogFile opens path for appending, creating the file and its directory if needed.
+// An empty path or DisabledLog means no file: it returns nil, nil.
 func openLogFile(path string) (*os.File, error) {
-	if path == "" {
+	if path == "" || path == DisabledLog {
 		return nil, nil
 	}
 
@@ -75,22 +81,22 @@ func (l *Logger) SetLogFile(accessPath, errorPath string) error {
 	return nil
 }
 
+// Log writes message to the access or error log file. The lock only covers reading the
+// writers: a write stuck on a stalled file must not keep Close waiting. A write that races
+// with Close fails on the closed file and the line is dropped.
 func (l *Logger) Log(level LogLevel, message string) {
 	l.mu.RLock()
-	defer l.mu.RUnlock()
-
-	switch level {
-	case LogError, LogCritical:
-		if l.errorLogger != nil {
-			l.errorLogger.Println(message)
-		}
-	default:
-		if l.accessLogger != nil {
-			l.accessLogger.Println(message)
-		}
+	target := l.accessLogger
+	if level == LogError || level == LogCritical {
+		target = l.errorLogger
 	}
+	outputLogs := l.outputLogs
+	l.mu.RUnlock()
 
-	if l.outputLogs {
+	if target != nil {
+		target.Println(message)
+	}
+	if outputLogs {
 		fmt.Println(message)
 	}
 }
