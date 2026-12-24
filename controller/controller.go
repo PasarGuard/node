@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -278,7 +279,22 @@ func (c *Controller) abortStart() {
 	}
 }
 
+// StartBackend starts the requested backend. The caller gets the error, and the node's own log the reason.
 func (c *Controller) StartBackend(ctx context.Context, backend *common.Backend) error {
+	err := c.startBackend(ctx, backend)
+	if err != nil {
+		logStartError(err)
+	}
+	return err
+}
+
+// logStartError logs the first line only: an error can carry the recent log lines of the core.
+func logStartError(err error) {
+	reason, _, _ := strings.Cut(err.Error(), "\n")
+	log.Println("failed to start the backend:", reason)
+}
+
+func (c *Controller) startBackend(ctx context.Context, backend *common.Backend) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
