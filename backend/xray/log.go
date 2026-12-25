@@ -43,22 +43,84 @@ func (c *Core) detectLogType(log string) {
 
 // writeLogFile writes an Xray output line to the access or the error log file.
 func writeLogFile(logger *nodeLogger.Logger, line string) {
-	if logger == nil {
+	if logger == nil || !logger.Enabled() {
 		return
 	}
-
-	if isAccessLog(line) {
-		logger.Log(nodeLogger.LogInfo, line)
-		return
-	}
-
-	logger.Log(nodeLogger.LogError, line)
+	logger.Log(logLevel(line), line)
 }
 
-// writePumpedLine records a line from the log pump. logger and generation belong to the process
+// logLevel picks the log file of an Xray output line: LogInfo for the access log, LogError
+// for the error log.
+func logLevel(line string) nodeLogger.LogLevel {
+	if isAccessLog(line) {
+		return nodeLogger.LogInfo
+	}
+	return nodeLogger.LogError
+}
+
+// logBatchSize is how many bytes a logBatch collects per log file before it writes them.
+const logBatchSize = 64 * 1024
+
+// logBatch collects the lines of the log pump, so that many lines cost one file write. Only
+// the pump goroutine uses it. With stdout output on (debug mode) it writes line by line, which
+// keeps access and error lines in order there.
+type logBatch struct {
+	logger  *nodeLogger.Logger
+	enabled bool
+	direct  bool
+	access  []byte
+	errors  []byte
+}
+
+func newLogBatch(logger *nodeLogger.Logger) *logBatch {
+	return &logBatch{logger: logger, enabled: logger.Enabled(), direct: logger.OutputsLogs()}
+}
+
+func (b *logBatch) add(line string) {
+	if !b.enabled {
+		return
+	}
+	level := logLevel(line)
+	if b.direct {
+		b.logger.Log(level, line)
+		return
+	}
+
+	buf := &b.access
+	if level == nodeLogger.LogError {
+		buf = &b.errors
+	}
+	if len(*buf) > 0 && len(*buf)+len(line)+1 > logBatchSize {
+		b.write(level, buf)
+	}
+	*buf = append(append(*buf, line...), '\n')
+	if len(*buf) >= logBatchSize {
+		b.write(level, buf)
+	}
+}
+
+// flush writes the collected lines to their files.
+func (b *logBatch) flush() {
+	b.write(nodeLogger.LogInfo, &b.access)
+	b.write(nodeLogger.LogError, &b.errors)
+}
+
+func (b *logBatch) write(level nodeLogger.LogLevel, buf *[]byte) {
+	if len(*buf) == 0 {
+		return
+	}
+	b.logger.WriteBlock(level, *buf)
+	if cap(*buf) > 2*logBatchSize {
+		*buf = nil // do not keep the memory of one very long line
+		return
+	}
+	*buf = (*buf)[:0]
+}
+
+// writePumpedLine records a line from the log pump. batch and generation belong to the process
 // that printed the line: the pump can outlive Stop, and after the next Start its lines must not
 // reach the new process's diagnostics, runtime tail or log stream.
-func (c *Core) writePumpedLine(logger *nodeLogger.Logger, generation uint64, line pumpedLine) {
+func (c *Core) writePumpedLine(batch *logBatch, generation uint64, line pumpedLine) {
 	var current bool
 	if line.startup {
 		current = c.recordStartupLogFrom(generation, line.text)
@@ -68,7 +130,9 @@ func (c *Core) writePumpedLine(logger *nodeLogger.Logger, generation uint64, lin
 	if current && c.logs != nil {
 		c.logs.Publish(line.text)
 	}
-	writeLogFile(logger, line.text)
+	if batch != nil {
+		batch.add(line.text)
+	}
 }
 
 func (c *Core) captureProcessLogs(ctx context.Context, pipe io.Reader, pump *logPump) {

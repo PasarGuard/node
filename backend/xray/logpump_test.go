@@ -1,11 +1,14 @@
 package xray
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	nodeLogger "github.com/pasarguard/node/logger"
 	"github.com/pasarguard/node/pkg/logstream"
 )
 
@@ -16,7 +19,7 @@ func TestLogPumpKeepsOrder(t *testing.T) {
 		mu.Lock()
 		got = append(got, line.text)
 		mu.Unlock()
-	})
+	}, nil)
 
 	for _, line := range []string{"a", "b", "c"} {
 		pump.push(pumpedLine{text: line})
@@ -44,7 +47,7 @@ func TestLogPumpPushDoesNotBlockOnAStalledWriter(t *testing.T) {
 		mu.Lock()
 		got = append(got, line.text)
 		mu.Unlock()
-	})
+	}, nil)
 
 	// The writer takes the first line and stalls on it
 	pump.push(pumpedLine{text: "first"})
@@ -78,7 +81,7 @@ func TestLogPumpPushDoesNotBlockOnAStalledWriter(t *testing.T) {
 
 func TestLogPumpIgnoresLinesAfterClose(t *testing.T) {
 	var got []string
-	pump := newLogPump(4, func(line pumpedLine) { got = append(got, line.text) })
+	pump := newLogPump(4, func(line pumpedLine) { got = append(got, line.text) }, nil)
 	pump.closeAndWait(time.Second)
 	pump.push(pumpedLine{text: "late"})
 	pump.closeAndWait(time.Second)
@@ -118,5 +121,100 @@ func TestPumpedLinesOfAnOldProcessAreIgnoredAfterRestart(t *testing.T) {
 	core.writePumpedLine(nil, 2, pumpedLine{text: failure, startup: true})
 	if got := core.LatestStartupFailure(); got != failure {
 		t.Fatalf("startup failure = %q, want the current process's line", got)
+	}
+}
+
+func newBatchedPump(t *testing.T) (pump *logPump, logger *nodeLogger.Logger, accessLog, errorLog string) {
+	t.Helper()
+	dir := t.TempDir()
+	accessLog, errorLog = filepath.Join(dir, "access.log"), filepath.Join(dir, "error.log")
+	logger = nodeLogger.New(false)
+	if err := logger.SetLogFile(accessLog, errorLog); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	batch := newLogBatch(logger)
+	pump = newLogPump(logPumpSize, func(line pumpedLine) { batch.add(line.text) }, batch.flush)
+	t.Cleanup(func() { pump.closeAndWait(time.Second) })
+	return pump, logger, accessLog, errorLog
+}
+
+func readLog(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// A quiet process must still get its last lines into the files, more than once.
+func TestLogPumpFlushesBatchWhileOpen(t *testing.T) {
+	pump, _, accessLog, errorLog := newBatchedPump(t)
+
+	want := ""
+	for range 2 {
+		pump.push(pumpedLine{text: benchAccessLine})
+		pump.push(pumpedLine{text: benchErrorLine})
+		want += "x"
+		deadline := time.Now().Add(5 * time.Second)
+		for strings.Count(readLog(t, accessLog), benchAccessLine+"\n") != len(want) ||
+			strings.Count(readLog(t, errorLog), benchErrorLine+"\n") != len(want) {
+			if time.Now().After(deadline) {
+				t.Fatalf("lines did not reach the files: access %q, error %q", readLog(t, accessLog), readLog(t, errorLog))
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+func TestLogPumpFlushesBatchOnClose(t *testing.T) {
+	pump, _, accessLog, errorLog := newBatchedPump(t)
+	pump.push(pumpedLine{text: "first"})
+	pump.push(pumpedLine{text: benchAccessLine})
+	pump.push(pumpedLine{text: ""})
+	pump.push(pumpedLine{text: "last"})
+	if !pump.closeAndWait(time.Second) {
+		t.Fatal("pump did not drain")
+	}
+
+	if got, want := readLog(t, errorLog), "first\n\nlast\n"; got != want {
+		t.Fatalf("error log = %q, want %q", got, want)
+	}
+	if got, want := readLog(t, accessLog), benchAccessLine+"\n"; got != want {
+		t.Fatalf("access log = %q, want %q", got, want)
+	}
+}
+
+func TestLogBatchWritesWhenFull(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "error.log")
+	logger := nodeLogger.New(false)
+	if err := logger.SetLogFile("", path); err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+	batch := newLogBatch(logger)
+
+	line := strings.Repeat("a", 1023) // 1 KiB with its newline
+	for range logBatchSize/1024 - 1 {
+		batch.add(line)
+	}
+	if got := readLog(t, path); got != "" {
+		t.Fatalf("wrote %d bytes before the batch was full", len(got))
+	}
+	batch.add(line)
+	if got := len(readLog(t, path)); got != logBatchSize {
+		t.Fatalf("full batch wrote %d bytes, want %d", got, logBatchSize)
+	}
+
+	// A line longer than a whole batch goes out at once, after the lines before it.
+	long := strings.Repeat("b", 3*logBatchSize)
+	batch.add("before")
+	batch.add(long)
+	if got := readLog(t, path)[logBatchSize:]; got != "before\n"+long+"\n" {
+		t.Fatalf("long line wrote %d bytes, or out of order", len(got))
+	}
+	if cap(batch.errors) > 2*logBatchSize {
+		t.Fatalf("batch keeps %d bytes after a long line", cap(batch.errors))
 	}
 }

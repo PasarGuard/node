@@ -101,6 +101,36 @@ func (l *Logger) Log(level LogLevel, message string) {
 	}
 }
 
+// Enabled reports whether Log writes anywhere: to a log file or to stdout.
+func (l *Logger) Enabled() bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.outputLogs || l.accessLogger != nil || l.errorLogger != nil
+}
+
+// OutputsLogs reports whether Log also prints every message to stdout.
+func (l *Logger) OutputsLogs() bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.outputLogs
+}
+
+// WriteBlock appends whole lines, each ending in a newline, to the log file that Log would
+// use for level, in one write. It never prints to stdout. As in Log, the lock does not cover
+// the write, and a block that races with Close is dropped.
+func (l *Logger) WriteBlock(level LogLevel, block []byte) {
+	l.mu.RLock()
+	file := l.accessLogFile
+	if level == LogError || level == LogCritical {
+		file = l.errorLogFile
+	}
+	l.mu.RUnlock()
+
+	if file != nil {
+		_, _ = file.Write(block)
+	}
+}
+
 func (l *Logger) Close() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
