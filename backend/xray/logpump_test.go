@@ -218,3 +218,27 @@ func TestLogBatchWritesWhenFull(t *testing.T) {
 		t.Fatalf("batch keeps %d bytes after a long line", cap(batch.errors))
 	}
 }
+
+// Xray accepts the same path for the access and the error log.
+func TestLogBatchKeepsOrderInASharedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "xray.log")
+	logger := nodeLogger.New(false)
+	if err := logger.SetLogFile(path, path); err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+	batch := newLogBatch(logger)
+	pump := newLogPump(logPumpSize, func(line pumpedLine) { batch.add(line.text) }, batch.flush)
+
+	want := ""
+	for _, line := range []string{"first", benchAccessLine, "last"} {
+		pump.push(pumpedLine{text: line})
+		want += line + "\n"
+	}
+	if !pump.closeAndWait(time.Second) {
+		t.Fatal("pump did not drain")
+	}
+	if got := readLog(t, path); got != want {
+		t.Fatalf("log = %q, want %q", got, want)
+	}
+}

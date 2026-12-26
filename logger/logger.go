@@ -115,6 +115,18 @@ func (l *Logger) OutputsLogs() bool {
 	return l.outputLogs
 }
 
+// SharesFile reports whether the access and the error log are the same file.
+func (l *Logger) SharesFile() bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.accessLogFile == nil || l.errorLogFile == nil {
+		return false
+	}
+	access, accessErr := l.accessLogFile.Stat()
+	errors, errorsErr := l.errorLogFile.Stat()
+	return accessErr == nil && errorsErr == nil && os.SameFile(access, errors)
+}
+
 // WriteBlock appends whole lines, each ending in a newline, to the log file that Log would
 // use for level, in one write. It never prints to stdout. As in Log, the lock does not cover
 // the write, and a block that races with Close is dropped.

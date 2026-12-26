@@ -62,8 +62,8 @@ func logLevel(line string) nodeLogger.LogLevel {
 const logBatchSize = 64 * 1024
 
 // logBatch collects the lines of the log pump, so that many lines cost one file write. Only
-// the pump goroutine uses it. With stdout output on (debug mode) it writes line by line, which
-// keeps access and error lines in order there.
+// the pump goroutine uses it. With stdout output on (debug mode), or with one file for both logs,
+// it writes line by line, which keeps access and error lines in order there.
 type logBatch struct {
 	logger  *nodeLogger.Logger
 	enabled bool
@@ -73,7 +73,11 @@ type logBatch struct {
 }
 
 func newLogBatch(logger *nodeLogger.Logger) *logBatch {
-	return &logBatch{logger: logger, enabled: logger.Enabled(), direct: logger.OutputsLogs()}
+	return &logBatch{
+		logger:  logger,
+		enabled: logger.Enabled(),
+		direct:  logger.OutputsLogs() || logger.SharesFile(),
+	}
 }
 
 func (b *logBatch) add(line string) {
