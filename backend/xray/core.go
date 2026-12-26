@@ -277,13 +277,17 @@ func (c *Core) Start(xConfig *Config, debugMode bool) error {
 
 	// Both pipe readers hand their lines to the pump, which writes them to the log
 	// sinks from its own goroutine, so a stalled log file cannot block Xray's output.
-	logger := c.logger
+	batch := newLogBatch(c.logger)
+	flush := batch.flush
+	if !batch.enabled || batch.direct {
+		flush = nil // nothing is held back
+	}
 	pump := newLogPump(logPumpSize, func(line pumpedLine) {
 		if line.stderr {
 			log.Printf("xray stderr: %s", line.text)
 		}
-		c.writePumpedLine(logger, generation, line)
-	})
+		c.writePumpedLine(batch, generation, line)
+	}, flush)
 
 	// Xray prints Go panics and fatal runtime errors to stderr. Without this
 	// they were discarded and a crash only showed up as an exit status.

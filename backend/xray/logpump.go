@@ -12,6 +12,8 @@ const (
 	logPumpSize = 4096
 	// logPumpDrainTimeout bounds how long a finished process waits for its queued lines.
 	logPumpDrainTimeout = time.Second
+	// logPumpFlushDelay is how long a line can wait in a batch before it is flushed.
+	logPumpFlushDelay = 100 * time.Millisecond
 )
 
 type pumpedLine struct {
@@ -27,21 +29,27 @@ type pumpedLine struct {
 // stop draining its pipe, so Xray would block on its next write to stdout or stderr. When
 // the queue is full, lines are dropped and counted, and the count is logged before the next
 // line that gets through.
+//
+// emit may hold lines back to batch them: flush is called at most logPumpFlushDelay after the
+// first of them, and before done closes. Xray prints line by line, so the queue is empty most
+// of the time and flushing whenever it is would not batch anything.
 type logPump struct {
 	lines   chan pumpedLine
 	done    chan struct{}
 	dropped atomic.Int64
 	emit    func(pumpedLine)
+	flush   func() // nil if emit holds nothing back
 
 	closeMu sync.RWMutex
 	closed  bool
 }
 
-func newLogPump(size int, emit func(pumpedLine)) *logPump {
+func newLogPump(size int, emit func(pumpedLine), flush func()) *logPump {
 	p := &logPump{
 		lines: make(chan pumpedLine, size),
 		done:  make(chan struct{}),
 		emit:  emit,
+		flush: flush,
 	}
 	go p.run()
 	return p
@@ -63,11 +71,31 @@ func (p *logPump) push(line pumpedLine) {
 
 func (p *logPump) run() {
 	defer close(p.done)
-	for line := range p.lines {
-		p.reportDropped()
-		p.emit(line)
+	if p.flush != nil {
+		defer p.flush() // runs before done closes
 	}
-	p.reportDropped()
+
+	timer := time.NewTimer(logPumpFlushDelay)
+	timer.Stop()
+	defer timer.Stop()
+	pending := false
+	for {
+		select {
+		case line, ok := <-p.lines:
+			p.reportDropped()
+			if !ok {
+				return
+			}
+			p.emit(line)
+			if p.flush != nil && !pending {
+				pending = true
+				timer.Reset(logPumpFlushDelay)
+			}
+		case <-timer.C:
+			pending = false
+			p.flush()
+		}
+	}
 }
 
 func (p *logPump) reportDropped() {
