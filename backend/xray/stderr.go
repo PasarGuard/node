@@ -3,6 +3,7 @@ package xray
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -89,8 +90,24 @@ func (w *stderrWriter) Flush() {
 	w.reportSuppressed()
 }
 
+// isCrashOutput reports whether a stderr line starts the report of a Go panic or
+// fatal runtime error. Everything Xray prints after it belongs to that report.
+func isCrashOutput(line string) bool {
+	return strings.HasPrefix(line, "panic: ") ||
+		strings.HasPrefix(line, "fatal error: ") ||
+		strings.HasPrefix(line, "unexpected fault address ")
+}
+
+// isStderrNoise reports whether a stderr line is about one client's connection.
+// Go's HTTP server inside Xray prints these whatever Xray's log level is, and
+// scanners can produce hundreds a second.
+func isStderrNoise(line string) bool {
+	return strings.Contains(line, " http: TLS handshake error from ")
+}
+
 func (w *stderrWriter) line(s string) {
-	if s == "" {
+	// Noise is dropped before the cap, so it cannot crowd out a crash report.
+	if s == "" || isStderrNoise(s) {
 		return
 	}
 	now := w.now()

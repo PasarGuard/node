@@ -75,3 +75,16 @@ func TestStderrWriterFlushReportsSuppressed(t *testing.T) {
 		t.Fatalf("last line = %q", last)
 	}
 }
+
+func TestStderrWriterDropsHandshakeNoise(t *testing.T) {
+	w, lines := collectStderr()
+	w.now = func() time.Time { return time.Unix(1000, 0) }
+
+	noise := "2026/12/27 08:27:35.212431 http: TLS handshake error from 192.0.2.1:44400: EOF\n"
+	_, _ = w.Write([]byte(strings.Repeat(noise, stderrLinesPerWindow+50) + "panic: boom\n"))
+	w.Flush()
+
+	if len(*lines) != 1 || (*lines)[0] != "panic: boom" {
+		t.Fatalf("lines = %q, want only the panic", *lines)
+	}
+}

@@ -282,9 +282,15 @@ func (c *Core) Start(xConfig *Config, debugMode bool) error {
 	if !batch.enabled || batch.direct {
 		flush = nil // nothing is held back
 	}
+	// With debug off, only crash output reaches the node log. In debug mode the
+	// logger already prints every line.
+	crashed := false // only the pump goroutine uses it
 	pump := newLogPump(logPumpSize, func(line pumpedLine) {
 		if line.stderr {
-			log.Printf("xray stderr: %s", line.text)
+			crashed = crashed || isCrashOutput(line.text)
+			if crashed && !debugMode {
+				log.Printf("xray stderr: %s", line.text)
+			}
 		}
 		c.writePumpedLine(batch, generation, line)
 	}, flush)
