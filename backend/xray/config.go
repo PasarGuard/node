@@ -854,6 +854,24 @@ func loopbackListenAddress(port int) string {
 	return addr.String()
 }
 
+// blocksEverything reports whether an outbound is the replacement of blackhole since Xray v26.12.22:
+// freedom whose first firewall rule blocks without conditions.
+func blocksEverything(outbound map[string]any) bool {
+	switch protocol, _ := outbound["protocol"].(string); strings.ToLower(strings.TrimSpace(protocol)) {
+	case "freedom", "direct":
+	default:
+		return false
+	}
+	settings, _ := outbound["settings"].(map[string]any)
+	rules, _ := settings["firewall"].([]any)
+	if len(rules) == 0 {
+		return false
+	}
+	rule, _ := rules[0].(map[string]any)
+	action, _ := rule["action"].(string)
+	return strings.EqualFold(action, "block") && rule["network"] == nil && rule["port"] == nil && rule["ip"] == nil
+}
+
 func (c *Config) outboundProtocolByTag() map[string]string {
 	rawOutbounds, ok := c.OutboundConfigs.([]any)
 	if !ok {
@@ -872,6 +890,9 @@ func (c *Config) outboundProtocolByTag() map[string]string {
 		protocol = strings.TrimSpace(protocol)
 		if tag == "" || protocol == "" {
 			continue
+		}
+		if blocksEverything(obj) {
+			protocol = "blackhole"
 		}
 		out[tag] = protocol
 	}
