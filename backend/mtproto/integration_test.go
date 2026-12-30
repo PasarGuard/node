@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -364,6 +365,13 @@ func TestIntegrationLifecycle(t *testing.T) {
 	}
 	if sys, err := mt.GetSysStats(l.ctx); err != nil || sys.GetAlloc() == 0 {
 		t.Errorf("GetSysStats = %v, %v; want telemt's memory", sys, err)
+	}
+
+	stamped := regexp.MustCompile(`^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\.\d{6} \[(Info|Warning|Error)\] \S`)
+	for _, line := range logLines(mt) {
+		if !stamped.MatchString(line) || strings.Contains(line, "tg://") {
+			t.Errorf("unexpected line in the log stream: %q", line)
+		}
 	}
 
 	configPath := mt.configPath

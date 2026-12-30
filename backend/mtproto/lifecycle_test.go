@@ -221,7 +221,7 @@ func TestSupervisorRestartsCrashedTelemt(t *testing.T) {
 	for {
 		select {
 		case line := <-logs:
-			if strings.HasPrefix(line, "telemt exited unexpectedly: exit status 1") {
+			if strings.Contains(line, "[Error] telemt exited unexpectedly: exit status 1") {
 				return
 			}
 		case <-ctx.Done():

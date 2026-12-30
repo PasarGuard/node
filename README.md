@@ -34,6 +34,7 @@ The MTProto backend runs [telemt](https://github.com/telemt/telemt) as a separat
 - telemt needs outbound access to Telegram. On start it checks the Telegram data centers, which can take up to a minute.
 - Start can take up to 90 s while telemt probes Telegram, and the panel's retry attaches to the backend that is starting or running.
 - Above 4096 users with stats or configured users, telemt stops its per-user series and the node bills from telemt's API totals, reported as downlink (no uplink and downlink split).
+- telemt names connections in its log only at `general.log_level` `verbose` or `debug`. The node turns off the proxy links that telemt prints at every start (`general.links.show`) and hides secrets in links, because they would show every user's secret in the log.
 - telemt refuses a config file above 8 MiB, which is about 196k users on one node without WEB mode (fewer with WEB, see below).
 
 ## WEB mode

@@ -239,6 +239,27 @@ func TestRenderForcesNodeKeys(t *testing.T) {
 	}
 }
 
+// telemt prints the links in general.links.show, with the users' secrets, at every start.
+func TestRenderPrintsNoLinksByDefault(t *testing.T) {
+	for raw, want := range map[string]string{
+		`{"server": {"port": 2222}}`: "[]",
+		`{"server": {"port": 2222}, "general": {"links": {"public_host": "a.example"}}}`: "[]",
+		`{"server": {"port": 2222}, "general": {"links": {"show": ["alice"]}}}`:          "[alice]",
+	} {
+		cfg, err := NewConfig(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := cfg.Render(map[string]*runtimeUser{"alice": {Username: "alice", Secret: testSecret}}, nil, 12345, 23456, "Bearer testtoken")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprint(tomlAt(decodeTOML(t, out), "general", "links", "show")); got != want {
+			t.Errorf("%s: show = %s, want %s", raw, got, want)
+		}
+	}
+}
+
 func TestRenderRejectsPortConflict(t *testing.T) {
 	const apiPort, metricsPort = 12345, 23456
 	users := map[string]*runtimeUser{"alice": {Username: "alice", Secret: testSecret}}

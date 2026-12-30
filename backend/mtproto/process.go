@@ -225,7 +225,8 @@ func (p *processManager) wait(run *telemtRun, stdout, stderr io.Reader) {
 			message += " with exit status 0"
 		}
 		log.Println(message)
-		p.publish(message)
+		p.startupTail.add(message)
+		p.logs.Publish(logstream.Stamp(time.Now().UTC(), "[Error] "+message))
 	}
 	close(run.waitDone)
 }
@@ -253,9 +254,13 @@ func (p *processManager) captureLogs(pipe io.Reader) {
 	}
 }
 
+// publish records a line of telemt's output. The startup tail also ends up in errors and the node's log.
 func (p *processManager) publish(line string) {
+	line = hideSecrets(line)
 	p.startupTail.add(line)
-	p.logs.Publish(line)
+	if strings.TrimSpace(line) != "" {
+		p.logs.Publish(streamLine(time.Now(), line))
+	}
 }
 
 func (p *processManager) Started() bool {
@@ -331,7 +336,7 @@ func (p *processManager) Reload() error {
 // stream, which the panel shows.
 func (p *processManager) Notice(message string) {
 	log.Println(message)
-	p.logs.Publish(message)
+	p.logs.Publish(logstream.Stamp(time.Now().UTC(), "[Warning] "+message))
 }
 
 // Stop terminates telemt and waits for it to exit, killing it after

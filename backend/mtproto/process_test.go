@@ -159,7 +159,8 @@ func TestProcessLogsReachSubscribersAndCloseCleanly(t *testing.T) {
 	for !seen["out-line"] || !seen["err-line"] {
 		select {
 		case line := <-logs:
-			seen[line] = true
+			_, text, _ := strings.Cut(line, "[Info] ")
+			seen[text] = true
 		case <-deadline:
 			t.Fatalf("timed out waiting for stdout and stderr lines, got %v", seen)
 		}

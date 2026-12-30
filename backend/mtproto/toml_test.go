@@ -224,6 +224,9 @@ tls_domain = 'example.com'
 [general]
 disable_colors = true
 
+[general.links]
+show = []
+
 [general.modes]
 classic = false
 secure = false
@@ -339,6 +342,9 @@ pgm_0123456789abcdef = '0123456789abcdef0123456789abcdef'
 
 [general]
 disable_colors = true
+
+[general.links]
+show = []
 
 [general.telemetry]
 user_enabled = true

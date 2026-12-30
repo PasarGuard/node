@@ -311,6 +311,7 @@ func (c *Config) Render(users map[string]*runtimeUser, marker *runtimeUser, apiP
 	api := ensureObject(server, "api")
 	access := ensureObject(root, "access")
 	logging := ensureObject(root, "logging")
+	links := ensureObject(general, "links")
 
 	// The node reads telemt's stderr for its log stream and startup errors,
 	// and streams it to the panel log viewer, where ANSI colours are noise.
@@ -319,6 +320,11 @@ func (c *Config) Render(users map[string]*runtimeUser, marker *runtimeUser, apiP
 	logging["destination"] = "stderr"
 	general["disable_colors"] = true
 	telemetry["user_enabled"] = true
+	// telemt prints the proxy links of all users at every start by default. They carry
+	// the users' secrets, and with many users they push everything else out of the log.
+	if _, set := links["show"]; !set {
+		links["show"] = []any{}
+	}
 
 	// metrics_port enables the Prometheus endpoint; metrics_listen pins it to
 	// loopback. telemt treats metrics_port as the enable flag, so both are set.
