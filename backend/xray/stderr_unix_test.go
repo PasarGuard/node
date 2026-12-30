@@ -65,6 +65,11 @@ func TestCoreRecordsStderrWhenXrayCrashes(t *testing.T) {
 			if !strings.Contains(line, "exit status 2") {
 				t.Fatalf("exit message = %q", line)
 			}
+			for _, line := range lines {
+				if _, err := time.Parse(logstream.TimeFormat, line[:min(len(line), len(logstream.TimeFormat))]); err != nil {
+					t.Errorf("no timestamp: %q", line)
+				}
+			}
 			return
 		case <-timeout:
 			t.Fatalf("no exit message; got:\n%s", strings.Join(lines, "\n"))

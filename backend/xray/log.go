@@ -6,8 +6,10 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
 	nodeLogger "github.com/pasarguard/node/logger"
+	"github.com/pasarguard/node/pkg/logstream"
 )
 
 var bufPool = sync.Pool{
@@ -131,11 +133,20 @@ func (c *Core) writePumpedLine(batch *logBatch, generation uint64, line pumpedLi
 	} else {
 		current = c.recordRuntimeLogFrom(generation, line.text)
 	}
-	if current && c.logs != nil {
-		c.logs.Publish(line.text)
+	if current {
+		c.publishLog(line.text)
 	}
 	if batch != nil {
 		batch.add(line.text)
+	}
+}
+
+// publishLog sends a line to the log stream. Xray writes its version banner and crash reports
+// without a time, and the lines about dropped output come from the node: they get the time now,
+// in the local zone like Xray's own lines.
+func (c *Core) publishLog(line string) {
+	if c.logs != nil {
+		c.logs.Publish(logstream.EnsureStamp(time.Now(), line))
 	}
 }
 
@@ -165,16 +176,12 @@ func (c *Core) recordProcessLog(output string) {
 
 func (c *Core) captureStartupLogLine(output string) {
 	c.RecordStartupLog(output)
-	if c.logs != nil {
-		c.logs.Publish(output)
-	}
+	c.publishLog(output)
 	c.detectLogType(output)
 }
 
 func (c *Core) captureRuntimeLogLine(output string) {
 	c.RecordRuntimeLog(output)
-	if c.logs != nil {
-		c.logs.Publish(output)
-	}
+	c.publishLog(output)
 	c.detectLogType(output)
 }

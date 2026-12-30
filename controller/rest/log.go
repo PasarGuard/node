@@ -17,6 +17,8 @@ func (s *Service) GetLogs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 
 	logChan := s.Backend().SubscribeLogs(r.Context())
+	// The client waits for the headers, and a quiet core may not log for a long time.
+	flusher.Flush()
 
 	for {
 		select {
