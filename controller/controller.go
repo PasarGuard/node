@@ -22,7 +22,7 @@ import (
 	"github.com/pasarguard/node/pkg/sysstats"
 )
 
-const NodeVersion = "0.5.8"
+const NodeVersion = "0.6.0"
 
 // keepAliveGrace is added to the configured keep-alive so a panel whose
 // health interval equals keep_alive does not trip the watchdog on jitter.
